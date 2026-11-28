@@ -1,5 +1,7 @@
 //! Clean-room AST → SWF v19 AVM1 bytecode lowering.
 
+use std::collections::HashSet;
+
 use crate::ast::{As2Class, AssignOp, BinOp, Expr, Stmt, UnaryOp, UpdateOp};
 use crate::bytecode::{
     BranchPatch, Emitter, OP_ADD2, OP_BIT_AND, OP_BIT_LSHIFT, OP_BIT_OR, OP_BIT_RSHIFT, OP_BIT_URSHIFT, OP_BIT_XOR,
@@ -15,13 +17,22 @@ struct LoopCtx {
     continues: Vec<BranchPatch>,
 }
 
+struct ClassScope {
+    name: String,
+    instance_members: HashSet<String>,
+    static_members: HashSet<String>,
+    is_static_method: bool,
+}
+
 struct Compiler {
     em: Emitter,
     loops: Vec<LoopCtx>,
+    class_scope: Option<ClassScope>,
+    locals: HashSet<String>,
 }
 
 pub fn compile_stmts(stmts: &[Stmt]) -> Vec<u8> {
-    let mut c = Compiler { em: Emitter::new(), loops: Vec::new() };
+    let mut c = Compiler { em: Emitter::new(), loops: Vec::new(), class_scope: None, locals: HashSet::new() };
     for s in stmts {
         c.stmt(s);
     }
@@ -29,7 +40,34 @@ pub fn compile_stmts(stmts: &[Stmt]) -> Vec<u8> {
 }
 
 pub fn compile_class(class: &As2Class) -> Vec<u8> {
-    let mut c = Compiler { em: Emitter::new(), loops: Vec::new() };
+    let mut instance_members = HashSet::new();
+    let mut static_members = HashSet::new();
+    for f in &class.fields {
+        if f.is_static {
+            static_members.insert(f.name.clone());
+        } else {
+            instance_members.insert(f.name.clone());
+        }
+    }
+    for m in &class.methods {
+        if m.is_static {
+            static_members.insert(m.name.clone());
+        } else {
+            instance_members.insert(m.name.clone());
+        }
+    }
+
+    let mut c = Compiler {
+        em: Emitter::new(),
+        loops: Vec::new(),
+        class_scope: Some(ClassScope {
+            name: class.name.clone(),
+            instance_members,
+            static_members,
+            is_static_method: false,
+        }),
+        locals: HashSet::new(),
+    };
     // Build constructor function (prepend instance field initializers to constructor body).
     let (ctor_params, mut ctor_body) = class.ctor.clone().unwrap_or_else(|| (Vec::new(), Vec::new()));
     let mut full_ctor = Vec::new();
@@ -71,7 +109,7 @@ pub fn compile_class(class: &As2Class) -> Vec<u8> {
         c.em.op(OP_GET_MEMBER);
     }
     c.em.push_str(short);
-    let ctor_bytes = c.compile_nested_body(&full_ctor);
+    let ctor_bytes = c.compile_nested_body(&ctor_params, &full_ctor, false);
     c.em.define_function("", &ctor_params, &ctor_bytes);
     c.em.op(OP_SET_MEMBER);
 
@@ -82,7 +120,7 @@ pub fn compile_class(class: &As2Class) -> Vec<u8> {
         c.em.op(OP_EXTENDS);
     }
 
-    // Instance methods on `<Class>.prototype.<method>`.
+    // Instance methods on `<Class>.prototype.<method>` and static methods on `<Class>.<method>`.
     for m in &class.methods {
         if m.is_static {
             c.push_global_path(&class.name);
@@ -92,7 +130,7 @@ pub fn compile_class(class: &As2Class) -> Vec<u8> {
             c.em.op(OP_GET_MEMBER);
         }
         c.em.push_str(&m.name);
-        let body_bytes = c.compile_nested_body(&m.body);
+        let body_bytes = c.compile_nested_body(&m.params, &m.body, m.is_static);
         c.em.define_function("", &m.params, &body_bytes);
         c.em.op(OP_SET_MEMBER);
     }
@@ -122,8 +160,16 @@ impl Compiler {
         }
     }
 
-    fn compile_nested_body(&mut self, stmts: &[Stmt]) -> Vec<u8> {
-        let mut child = Compiler { em: Emitter::new(), loops: Vec::new() };
+    fn compile_nested_body(&mut self, params: &[String], stmts: &[Stmt], is_static_method: bool) -> Vec<u8> {
+        let mut locals: HashSet<String> = params.iter().cloned().collect();
+        collect_local_vars(stmts, &mut locals);
+        let class_scope = self.class_scope.as_ref().map(|cs| ClassScope {
+            name: cs.name.clone(),
+            instance_members: cs.instance_members.clone(),
+            static_members: cs.static_members.clone(),
+            is_static_method,
+        });
+        let mut child = Compiler { em: Emitter::new(), loops: Vec::new(), class_scope, locals };
         child.em.share_pool_from(&self.em);
         for s in stmts {
             child.stmt(s);
@@ -131,6 +177,26 @@ impl Compiler {
         let bytes = child.em.take_buf();
         self.em.merge_pool_from(child.em);
         bytes
+    }
+
+    /// Resolve a bare identifier in an AS2 class method to `this.<name>` or `_global.<Class>.<name>`
+    /// when it refers to a class member not shadowed by a local variable or parameter.
+    fn resolve_class_ident(&self, name: &str) -> Option<Expr> {
+        if self.locals.contains(name) {
+            return None;
+        }
+        let cs = self.class_scope.as_ref()?;
+        if !cs.is_static_method && cs.instance_members.contains(name) {
+            return Some(Expr::Member { object: Box::new(Expr::This), prop: name.to_string() });
+        }
+        if cs.static_members.contains(name) {
+            let mut base = Expr::Ident("_global".to_string());
+            for part in cs.name.split('.') {
+                base = Expr::Member { object: Box::new(base), prop: part.to_string() };
+            }
+            return Some(Expr::Member { object: Box::new(base), prop: name.to_string() });
+        }
+        None
     }
 
     fn stmt(&mut self, s: &Stmt) {
@@ -322,7 +388,7 @@ impl Compiler {
                 }
             }
             Stmt::Function { name, params, body } => {
-                let body_bytes = self.compile_nested_body(body);
+                let body_bytes = self.compile_nested_body(params, body, false);
                 self.em.define_function(name, params, &body_bytes);
             }
             Stmt::Throw(e) => {
@@ -404,8 +470,12 @@ impl Compiler {
                 self.em.op(OP_GET_VARIABLE);
             }
             Expr::Ident(name) => {
-                self.em.push_str(name);
-                self.em.op(OP_GET_VARIABLE);
+                if let Some(member) = self.resolve_class_ident(name) {
+                    self.expr(&member);
+                } else {
+                    self.em.push_str(name);
+                    self.em.op(OP_GET_VARIABLE);
+                }
             }
             Expr::Unary { op, expr } => match op {
                 UnaryOp::Neg => {
@@ -544,7 +614,19 @@ impl Compiler {
                     self.expr(a);
                 }
                 self.em.push_i32(args.len() as i32);
-                match callee.as_ref() {
+                let resolved;
+                let callee_ref = match callee.as_ref() {
+                    Expr::Ident(name) => {
+                        if let Some(m) = self.resolve_class_ident(name) {
+                            resolved = m;
+                            &resolved
+                        } else {
+                            callee.as_ref()
+                        }
+                    }
+                    other => other,
+                };
+                match callee_ref {
                     Expr::Ident(name) => {
                         self.em.push_str(name);
                         self.em.op(OP_CALL_FUNCTION);
@@ -614,7 +696,7 @@ impl Compiler {
                 self.em.op(OP_INIT_OBJECT);
             }
             Expr::FunctionLit { params, body } => {
-                let body_bytes = self.compile_nested_body(body);
+                let body_bytes = self.compile_nested_body(params, body, false);
                 self.em.define_function("", params, &body_bytes);
             }
             Expr::Seq(items) => {
@@ -632,6 +714,11 @@ impl Compiler {
     }
 
     fn assign_set(&mut self, target: &Expr, value: &Expr) {
+        if let Expr::Ident(name) = target
+            && let Some(member) = self.resolve_class_ident(name)
+        {
+            return self.assign_set(&member, value);
+        }
         match target {
             Expr::Ident(name) => {
                 self.expr(value);
@@ -681,6 +768,46 @@ impl Compiler {
         };
         let combined = Expr::Binary { op: bin, left: Box::new(target.clone()), right: Box::new(rhs.clone()) };
         self.assign_set(target, &combined);
+    }
+}
+
+fn collect_local_vars(stmts: &[Stmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Var(decls) => {
+                for (name, _) in decls {
+                    out.insert(name.clone());
+                }
+            }
+            Stmt::Block(list) => collect_local_vars(list, out),
+            Stmt::If { then_branch, else_branch, .. } => {
+                collect_local_vars(std::slice::from_ref(then_branch.as_ref()), out);
+                if let Some(eb) = else_branch {
+                    collect_local_vars(std::slice::from_ref(eb.as_ref()), out);
+                }
+            }
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => {
+                collect_local_vars(std::slice::from_ref(body.as_ref()), out);
+            }
+            Stmt::For { init, body, .. } => {
+                if let Some(init) = init {
+                    collect_local_vars(std::slice::from_ref(init.as_ref()), out);
+                }
+                collect_local_vars(std::slice::from_ref(body.as_ref()), out);
+            }
+            Stmt::ForIn { var_name, is_local, body, .. } => {
+                if *is_local {
+                    out.insert(var_name.clone());
+                }
+                collect_local_vars(std::slice::from_ref(body.as_ref()), out);
+            }
+            Stmt::Switch { cases, .. } => {
+                for (_, list) in cases {
+                    collect_local_vars(list, out);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
