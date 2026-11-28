@@ -1,8 +1,8 @@
 //! Clean-room SWF bit/byte writer (Adobe SWF File Format Specification v19, §1–§2).
 //!
-//! SWF is big-endian for integer fields and little-endian for floating point. Bit fields are
-//! written most-significant bit first; byte-aligned fields are written after the pending bit
-//! buffer is flushed ([`Writer::align`]), which the byte writers do implicitly.
+//! SWF is little-endian for integer and floating-point fields. Bit fields are written
+//! most-significant bit first; byte-aligned fields are written after the pending bit buffer
+//! is flushed ([`Writer::align`]), which the byte writers do implicitly.
 
 use anicraft_geom::Affine;
 
@@ -120,20 +120,19 @@ impl Writer {
 
     pub fn u16(&mut self, v: u16) {
         self.align();
-        self.bytes.push((v >> 8) as u8);
-        self.bytes.push((v & 0xff) as u8);
+        self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
     pub fn u24(&mut self, v: u32) {
         self.align();
-        self.bytes.push((v >> 16) as u8);
-        self.bytes.push((v >> 8) as u8);
-        self.bytes.push(v as u8);
+        self.bytes.push((v & 0xff) as u8);
+        self.bytes.push(((v >> 8) & 0xff) as u8);
+        self.bytes.push(((v >> 16) & 0xff) as u8);
     }
 
     pub fn u32(&mut self, v: u32) {
         self.align();
-        self.bytes.extend_from_slice(&v.to_be_bytes());
+        self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
     pub fn i16(&mut self, v: i16) {
@@ -177,24 +176,15 @@ impl Writer {
         self.u8((c.a * 255.0).round() as u8);
     }
 
-    /// SWF length-prefixed UTF-8 string (no null terminator except the empty string).
+    /// SWF NUL-terminated UTF-8 string (SWF v19 §1 "String values").
     pub fn string(&mut self, s: &str) {
-        let b = s.as_bytes();
-        if b.is_empty() {
-            self.u8(0);
-            return;
+        self.align();
+        for &b in s.as_bytes() {
+            if b != 0 {
+                self.bytes.push(b);
+            }
         }
-        if b.len() < 0xff {
-            self.u8(b.len() as u8);
-        } else if b.len() < 0xffff {
-            self.u8(0xff);
-            self.u16(b.len() as u16);
-        } else {
-            self.u8(0xff);
-            self.u16(0xffff);
-            self.u32(b.len() as u32);
-        }
-        self.bytes(b);
+        self.bytes.push(0);
     }
 
     // ----- SWF records -----------------------------------------------------------------------
@@ -286,18 +276,16 @@ pub fn twips_matrix(m: &Affine) -> Affine {
 }
 
 /// A tag header (code in the top 10 bits, length in the low 6, extended to a UI32 when the
-/// length needs it) followed by the body bytes.
+/// length needs it) followed by the body bytes, little-endian per SWF v19 §2.
 pub fn tag(code: u16, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 6);
     if body.len() < 0x3f {
-        let h = (u32::from(code) << 6) | body.len() as u32;
-        out.push((h >> 8) as u8);
-        out.push((h & 0xff) as u8);
+        let h = (code << 6) | body.len() as u16;
+        out.extend_from_slice(&h.to_le_bytes());
     } else {
-        let h = (u32::from(code) << 6) | 0x3f;
-        out.push((h >> 8) as u8);
-        out.push((h & 0xff) as u8);
-        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let h = (code << 6) | 0x3f;
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     }
     out.extend_from_slice(body);
     out
@@ -360,10 +348,10 @@ mod tests {
     }
 
     #[test]
-    fn strings_are_length_prefixed() {
+    fn strings_are_nul_terminated() {
         let mut w = Writer::new();
         w.string("hello");
-        assert_eq!(w.into_bytes(), [5, b'h', b'e', b'l', b'l', b'o']);
+        assert_eq!(w.into_bytes(), [b'h', b'e', b'l', b'l', b'o', 0]);
         let mut w = Writer::new();
         w.string("");
         assert_eq!(w.into_bytes(), [0]);

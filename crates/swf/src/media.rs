@@ -161,7 +161,7 @@ mod tests {
     fn define_sound_uses_uncompressed_16bit() {
         let p = PreparedSound { rate_code: 3, rate: 44100, channels: 1, pcm16: vec![0, 0, 1, 0], frames: 2 };
         let body = define_sound(7, &p);
-        assert_eq!(&body[0..2], &[0, 7]);
+        assert_eq!(&body[0..2], &[7, 0]);
         // Format(3, 4 bits) Rate(3, 2 bits) Size(16-bit = 1) Type(mono = 0) = 0b0011_1110.
         assert_eq!(body[2], 0b0011_1110);
     }

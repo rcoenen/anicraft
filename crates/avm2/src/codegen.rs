@@ -338,6 +338,7 @@ fn event_name(ev: ListenEvent) -> &'static str {
         ListenEvent::EnterFrame => "enterFrame",
         ListenEvent::KeyDown => "keyDown",
         ListenEvent::KeyUp => "keyUp",
+        ListenEvent::Change => "change",
     }
 }
 
@@ -653,6 +654,10 @@ fn load(abc: &mut Abc, env: &Env<'_>, asm: &mut Asm, to: &LValue, line: u32) -> 
             place(abc, env, asm, at, line)?;
             asm.get_property(abc.qname_public(property_name(*p)));
         }
+        LValue::Field { at, p } => {
+            place(abc, env, asm, at, line)?;
+            asm.get_property(abc.qname_public(p.name()));
+        }
         LValue::Text { at } => {
             place(abc, env, asm, at, line)?;
             asm.get_property(abc.qname_public("text"));
@@ -691,6 +696,14 @@ fn store(abc: &mut Abc, env: &Env<'_>, asm: &mut Asm, to: &LValue, line: u32, ke
             place(abc, env, asm, at, line)?;
             asm.swap();
             asm.set_property(abc.qname_public(property_name(*p)));
+        }
+        LValue::Field { at, p } => {
+            if keep {
+                asm.dup();
+            }
+            place(abc, env, asm, at, line)?;
+            asm.swap();
+            asm.set_property(abc.qname_public(p.name()));
         }
         LValue::Text { at } => {
             if keep {

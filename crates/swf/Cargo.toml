@@ -13,6 +13,7 @@ anicraft-doc.workspace = true
 anicraft-text.workspace = true
 anicraft-audio.workspace = true
 anicraft-actions.workspace = true
+anicraft-avm2.workspace = true
 # zlib for the CWS body; the same reviewed miniz_oxide already used by engine, xfl and flamedia.
 miniz_oxide = "0.8"
 

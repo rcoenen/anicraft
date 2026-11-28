@@ -325,6 +325,7 @@ dependencies = [
  "anicraft-render",
  "anicraft-svg",
  "anicraft-swf",
+ "anicraft-swf-as3c",
  "anicraft-text",
  "anicraft-xfl",
  "anicraft-xml",
@@ -448,6 +449,7 @@ version = "0.3.0"
 dependencies = [
  "anicraft-actions",
  "anicraft-audio",
+ "anicraft-avm2",
  "anicraft-doc",
  "anicraft-geom",
  "anicraft-text",

@@ -64,7 +64,7 @@ fn uncompressed_movie_declares_its_exact_length() {
     let doc = make_doc();
     let data = export_doc(&doc, false);
     assert_eq!(&data[0..3], b"FWS");
-    let declared = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    let declared = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
     assert_eq!(declared, data.len());
     parse(&data).expect("parse");
 }
@@ -148,4 +148,30 @@ fn export_is_deterministic() {
     let a = export_doc(&doc, true);
     let b = export_doc(&doc, true);
     assert_eq!(a, b);
+}
+
+#[test]
+fn as3_frame_script_emits_verified_do_abc_and_symbol_class() {
+    let mut doc = make_doc();
+    set_frames(&mut doc, 3);
+    let tl = doc.timeline_mut(0);
+    let layer = Arc::make_mut(&mut tl.layers[0]);
+    let kf = Arc::make_mut(&mut layer.keyframes[0]);
+    kf.script = Some(anicraft_actions::FrameScript::Source(Arc::new(anicraft_actions::SourceScript::new(
+        anicraft_actions::Language::ActionScript3,
+        "var count:int = 1;\nstop();\ntrace(\"ready\");",
+    ))));
+
+    let out = export(&doc, &ExportOptions { compress: false, ..ExportOptions::default() }).expect("export");
+    assert_eq!(out.report.scripts_compiled, 1);
+    assert_eq!(out.report.scripts_unsupported, 0);
+
+    let swf = parse(&out.swf).expect("parse");
+    let do_abc = swf.tags.iter().find(|(c, _)| *c == 82).map(|(_, b)| b.as_slice()).expect("DoABC tag 82");
+    assert!(swf.tags.iter().any(|(c, _)| *c == 76), "SymbolClass tag 76");
+    // DoABC payload: 4-byte flags + NUL-terminated name + ABC bytes.
+    let nul = do_abc[4..].iter().position(|&b| b == 0).expect("DoABC name NUL");
+    let abc = &do_abc[4 + nul + 1..];
+    let issues = anicraft_avm2::verify::verify(abc);
+    assert!(issues.is_empty(), "AVM2 verifier issues: {issues:?}");
 }

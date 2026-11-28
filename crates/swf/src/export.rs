@@ -67,7 +67,9 @@ pub struct ExportReport {
     pub bytes: usize,
     pub frames: u32,
     pub characters: u32,
-    /// Frame scripts that Stage 1 does not compile (Stage 2 handles AVM2).
+    /// Frame scripts compiled natively to AVM2 bytecode (`DoABC` + `SymbolClass`).
+    pub scripts_compiled: u32,
+    /// Frame scripts that could not be compiled natively (reported in `notes`).
     pub scripts_unsupported: u32,
     pub notes: Vec<String>,
 }
@@ -76,6 +78,8 @@ pub struct ExportReport {
 pub struct SwfExport {
     pub swf: Vec<u8>,
     pub report: ExportReport,
+    /// `(character_id, class_name)` pairs for exported library symbols with linkage.
+    pub symbol_classes: Vec<(u16, String)>,
 }
 
 /// Exports `doc` to a SWF binary.
@@ -104,25 +108,27 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<SwfExport, String>
     let swf = assemble(version, &body.into_bytes(), opts.compress);
     report.bytes = swf.len();
     report.characters = u32::from(dict.next.saturating_sub(1));
+    let symbol_classes = collect_symbol_classes(doc, &dict);
 
-    Ok(SwfExport { swf, report })
+    Ok(SwfExport { swf, report, symbol_classes })
 }
 
 fn assemble(version: u8, body: &[u8], compress: bool) -> Vec<u8> {
     let signature: &[u8; 3] = if compress { b"CWS" } else { b"FWS" };
     let payload: Vec<u8> = if compress { miniz_oxide::deflate::compress_to_vec_zlib(body, 6) } else { body.to_vec() };
-    let total = 8 + payload.len() as u32;
-    let mut out = Vec::with_capacity(total as usize);
+    let uncompressed_len = 8 + body.len() as u32;
+    let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(signature);
     out.push(version);
-    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(&uncompressed_len.to_le_bytes());
     out.extend_from_slice(&payload);
     out
 }
 
 fn file_attributes(network: bool) -> Vec<u8> {
     let mut w = Writer::new();
-    let flags: u32 = 0x0800_0000 | (u32::from(network) << 24);
+    // SWF v19 FileAttributes: bit 3 = ActionScript3 (0x08), bit 0 = UseNetwork (0x01) in byte 0.
+    let flags: u32 = 0x08 | u32::from(network);
     w.u32(flags);
     tag(TAG_FILE_ATTRIBUTES, &w.into_bytes())
 }
@@ -160,15 +166,135 @@ fn emit_movie(doc: &Document, dict: &mut Dict, defs: &mut Writer, root: &mut Wri
     for scene in &doc.scenes {
         emit_timeline(doc, &scene.timeline, dict, defs, root, report)?;
     }
-    report.scripts_unsupported = count_scripts(doc);
-    if report.scripts_unsupported > 0 {
-        report.notes.push(format!("{} frame script(s) are not compiled in Stage 1 (native AVM2 export lands separately)", report.scripts_unsupported));
-    }
+    emit_avm2(doc, dict, defs, report);
     Ok(())
 }
 
-fn count_scripts(doc: &Document) -> u32 {
-    doc.timelines().flat_map(|tl| &tl.layers).flat_map(|l| &l.keyframes).filter(|k| k.script.is_some()).count() as u32
+fn collect_symbol_classes(doc: &Document, dict: &Dict) -> Vec<(u16, String)> {
+    let mut out = Vec::new();
+    for sym in &doc.library {
+        let Some(linkage) = &sym.linkage else { continue };
+        if linkage.class.is_empty() {
+            continue;
+        }
+        if let Some(&id) = dict.sprites.get(&sym.id).or_else(|| dict.buttons.get(&sym.id)) {
+            out.push((id, linkage.class.clone()));
+        }
+    }
+    out
+}
+
+/// Compile supported AS3 frame scripts natively to AVM2 (`DoABC` + `SymbolClass`).
+fn emit_avm2(doc: &Document, dict: &Dict, defs: &mut Writer, report: &mut ExportReport) {
+    let mut movie = anicraft_avm2::Movie::default();
+    let root_class = if doc.document_class.trim().is_empty() { "MainTimeline" } else { doc.document_class.trim() };
+    if let Some(root_tl) = collect_root_scripts(doc, root_class, report) {
+        movie.timelines.push(root_tl);
+    }
+    for sym in &doc.library {
+        let Some(&char_id) = dict.sprites.get(&sym.id) else { continue };
+        let class_name = sym
+            .linkage
+            .as_ref()
+            .filter(|l| !l.class.is_empty())
+            .map_or_else(|| format!("Symbol_{char_id}"), |l| l.class.clone());
+        if let Some(sym_tl) = collect_timeline_scripts(&sym.timeline, &class_name, char_id, 0, report) {
+            movie.timelines.push(sym_tl);
+        }
+    }
+    if movie.timelines.is_empty() {
+        return;
+    }
+    let out = movie.compile();
+    if out.ok() && !out.do_abc.is_empty() {
+        defs.bytes(&out.do_abc);
+        defs.bytes(&out.symbol_class);
+        report.scripts_compiled = out.scripts_compiled as u32;
+    } else {
+        report.scripts_unsupported += out.scripts_unsupported as u32 + out.scripts_compiled as u32;
+        for d in out.diagnostics {
+            report.notes.push(format!("AVM2 compilation skipped: {d}"));
+        }
+    }
+}
+
+fn collect_root_scripts(doc: &Document, class_name: &str, report: &mut ExportReport) -> Option<anicraft_avm2::Timeline> {
+    let mut compiled_scripts = Vec::new();
+    let mut decl_inputs = Vec::new();
+    let mut offset = 0u32;
+    for scene in &doc.scenes {
+        gather_timeline_scripts(&scene.timeline, offset, &mut compiled_scripts, &mut decl_inputs, report);
+        offset = offset.saturating_add(scene.timeline.frame_count().max(1));
+    }
+    if compiled_scripts.is_empty() {
+        return None;
+    }
+    let decls = anicraft_actions::as3::Decls::build(decl_inputs.iter());
+    let mut tl = anicraft_avm2::Timeline::new(class_name, 0, decls);
+    tl.scripts = compiled_scripts;
+    Some(tl)
+}
+
+fn collect_timeline_scripts(
+    tl: &Timeline,
+    class_name: &str,
+    char_id: u16,
+    frame_offset: u32,
+    report: &mut ExportReport,
+) -> Option<anicraft_avm2::Timeline> {
+    let mut compiled_scripts = Vec::new();
+    let mut decl_inputs = Vec::new();
+    gather_timeline_scripts(tl, frame_offset, &mut compiled_scripts, &mut decl_inputs, report);
+    if compiled_scripts.is_empty() {
+        return None;
+    }
+    let decls = anicraft_actions::as3::Decls::build(decl_inputs.iter());
+    let mut out = anicraft_avm2::Timeline::new(class_name, char_id, decls);
+    out.scripts = compiled_scripts;
+    Some(out)
+}
+
+fn gather_timeline_scripts(
+    tl: &Timeline,
+    frame_offset: u32,
+    out: &mut Vec<anicraft_avm2::FrameScript>,
+    decls_in: &mut Vec<anicraft_actions::as3::Compiled>,
+    report: &mut ExportReport,
+) {
+    let mut by_frame: Vec<(u32, usize, &anicraft_actions::FrameScript)> = Vec::new();
+    for (li, layer) in tl.layers.iter().enumerate() {
+        for kf in &layer.keyframes {
+            if let Some(script) = &kf.script {
+                by_frame.push((frame_offset.saturating_add(kf.start), li, script));
+            }
+        }
+    }
+    by_frame.sort_by_key(|(f, li, _)| (*f, *li));
+    for (frame, _, script) in by_frame {
+        match script {
+            anicraft_actions::FrameScript::Source(src) => match src.compiled() {
+                Ok(compiled) => {
+                    out.push(anicraft_avm2::FrameScript {
+                        frame,
+                        body: compiled.body.clone(),
+                        inner: compiled.inner.clone(),
+                        line: 1,
+                    });
+                    decls_in.push(compiled.clone());
+                }
+                Err(problems) => {
+                    report.scripts_unsupported += 1;
+                    if let Some(first) = problems.first() {
+                        report.notes.push(format!("frame {}: script not compiled natively ({first}); configure ANICRAFT_AS3C for full AS3", frame + 1));
+                    }
+                }
+            },
+            anicraft_actions::FrameScript::Actions(_) | anicraft_actions::FrameScript::Plugin { .. } => {
+                report.scripts_unsupported += 1;
+                report.notes.push(format!("frame {}: non-AS3 frame script skipped in native SWF export", frame + 1));
+            }
+        }
+    }
 }
 
 // ----- depth assignment -----------------------------------------------------------------------

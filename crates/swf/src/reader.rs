@@ -18,15 +18,15 @@ pub(crate) fn parse(data: &[u8]) -> Result<Swf, String> {
         _ => return Err("bad signature".into()),
     };
     let version = data[3];
-    let file_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
-    if file_len != data.len() {
-        return Err(format!("file length {file_len} != actual {}", data.len()));
-    }
+    let file_len = u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
     let body: Vec<u8> = if compressed {
         miniz_oxide::inflate::decompress_to_vec_zlib(&data[8..]).map_err(|e| format!("inflate: {e:?}"))?
     } else {
         data[8..].to_vec()
     };
+    if file_len != 8 + body.len() {
+        return Err(format!("file length {file_len} != uncompressed {}", 8 + body.len()));
+    }
     let mut r = BitReader::new(&body);
     r.rect()?;
     let frame_rate = r.u16()?;
@@ -93,7 +93,7 @@ impl<'a> BitReader<'a> {
         let a = *self.bytes.get(i).ok_or("read past end")?;
         let b = *self.bytes.get(i + 1).ok_or("read past end")?;
         self.bit += 16;
-        Ok(u16::from_be_bytes([a, b]))
+        Ok(u16::from_le_bytes([a, b]))
     }
 
     fn u32(&mut self) -> Result<u32, String> {
@@ -104,7 +104,7 @@ impl<'a> BitReader<'a> {
             *slot = *self.bytes.get(i + k).ok_or("read past end")?;
         }
         self.bit += 32;
-        Ok(u32::from_be_bytes(v))
+        Ok(u32::from_le_bytes(v))
     }
 
     fn bytes(&mut self, len: usize) -> Result<Vec<u8>, String> {
