@@ -1,0 +1,1034 @@
+//! Document → SWF export orchestration (ADR 0135).
+//!
+//! Maps AniCraft's document model to SWF v10+ tags: `FileAttributes`, `SetBackgroundColor`,
+//! `DefineShape4`, `DefineSprite`, `DefineButton2`, `DefineMorphShape2`, `DefineEditText`,
+//! `DefineBitsLossless2`, `DefineSound`/`StartSound`, `SoundStreamHead2`/`SoundStreamBlock`,
+//! `PlaceObject3`, `RemoveObject2`, `FrameLabel`, `ShowFrame` and `End`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use anicraft_doc::{
+    BitmapId, BlendMode, ColorTransform, Document, Element, ElementId, ElementKind, Filter, LayerId, LayerKind, Paint,
+    Rgba, Shape, Sound, SoundId, SoundSync, Stroke, Symbol, SymbolId, SymbolKind, TextBlock, Timeline, TweenKind,
+    evaluate_layer_elements, expand_groups,
+};
+use anicraft_geom::{Affine, FillRule, Path, PathCmd, Rect, Vec2};
+
+use crate::effects::{blend_code, filter_list_body};
+use crate::media::{self, PreparedSound};
+use crate::shape::{self, Layer as ShapeLayer, ShapeInput};
+use crate::text::define_edit_text;
+use crate::writer::{px_to_twips, signed_bits_of, tag, twips_matrix, Writer};
+
+const TAG_END: u16 = 0;
+const TAG_SHOW_FRAME: u16 = 1;
+const TAG_SET_BACKGROUND_COLOR: u16 = 9;
+const TAG_DEFINE_SOUND: u16 = 14;
+const TAG_START_SOUND: u16 = 15;
+const TAG_SOUND_STREAM_BLOCK: u16 = 19;
+const TAG_REMOVE_OBJECT2: u16 = 28;
+const TAG_DEFINE_BUTTON2: u16 = 34;
+const TAG_DEFINE_BITS_LOSSLESS2: u16 = 36;
+const TAG_DEFINE_EDIT_TEXT: u16 = 37;
+const TAG_DEFINE_SPRITE: u16 = 39;
+const TAG_FRAME_LABEL: u16 = 43;
+const TAG_SOUND_STREAM_HEAD2: u16 = 45;
+const TAG_FILE_ATTRIBUTES: u16 = 69;
+const TAG_PLACE_OBJECT3: u16 = 70;
+const TAG_DEFINE_SCALING_GRID: u16 = 78;
+const TAG_DEFINE_SHAPE4: u16 = 83;
+const TAG_DEFINE_MORPH_SHAPE2: u16 = 84;
+
+fn twips(v: f32) -> i32 {
+    px_to_twips(v)
+}
+
+/// Export options.
+#[derive(Clone, Copy, Debug)]
+pub struct ExportOptions {
+    /// zlib `CWS` (true) or uncompressed `FWS` (false).
+    pub compress: bool,
+    /// SWF version (at least 10).
+    pub version: u8,
+    /// `FileAttributes` UseNetwork flag (default false: local playback).
+    pub use_network: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        ExportOptions { compress: true, version: 10, use_network: false }
+    }
+}
+
+/// What was left out or downgraded, for honest reporting (AGENTS.md rule 15).
+#[derive(Default)]
+pub struct ExportReport {
+    pub bytes: usize,
+    pub frames: u32,
+    pub characters: u32,
+    /// Frame scripts that Stage 1 does not compile (Stage 2 handles AVM2).
+    pub scripts_unsupported: u32,
+    pub notes: Vec<String>,
+}
+
+/// A finished SWF and its report.
+pub struct SwfExport {
+    pub swf: Vec<u8>,
+    pub report: ExportReport,
+}
+
+/// Exports `doc` to a SWF binary.
+pub fn export(doc: &Document, opts: &ExportOptions) -> Result<SwfExport, String> {
+    let version = opts.version.max(10);
+    let mut dict = Dict::default();
+    let mut defs = Writer::new();
+    let mut root = Writer::new();
+    let mut report = ExportReport::default();
+
+    let frames = doc.frame_count();
+    report.frames = frames;
+
+    emit_movie(doc, &mut dict, &mut defs, &mut root, &mut report)?;
+
+    let mut body = Writer::new();
+    body.rect(0, twips(doc.stage.width as f32), 0, twips(doc.stage.height as f32));
+    body.u16((doc.stage.fps.clamp(1.0, 240.0) * 256.0).round() as u16);
+    body.u16(frames.min(u16::MAX as u32) as u16);
+    body.bytes(&file_attributes(opts.use_network));
+    body.bytes(&set_background(doc.stage.background));
+    body.bytes(defs.as_bytes());
+    body.bytes(root.as_bytes());
+    body.bytes(&tag(TAG_END, &[]));
+
+    let swf = assemble(version, &body.into_bytes(), opts.compress);
+    report.bytes = swf.len();
+    report.characters = u32::from(dict.next.saturating_sub(1));
+
+    Ok(SwfExport { swf, report })
+}
+
+fn assemble(version: u8, body: &[u8], compress: bool) -> Vec<u8> {
+    let signature: &[u8; 3] = if compress { b"CWS" } else { b"FWS" };
+    let payload: Vec<u8> = if compress { miniz_oxide::deflate::compress_to_vec_zlib(body, 6) } else { body.to_vec() };
+    let total = 8 + payload.len() as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(signature);
+    out.push(version);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+fn file_attributes(network: bool) -> Vec<u8> {
+    let mut w = Writer::new();
+    let flags: u32 = 0x0800_0000 | (u32::from(network) << 24);
+    w.u32(flags);
+    tag(TAG_FILE_ATTRIBUTES, &w.into_bytes())
+}
+
+fn set_background(c: Rgba) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.rgb(c);
+    tag(TAG_SET_BACKGROUND_COLOR, &w.into_bytes())
+}
+
+// ----- character dictionary -------------------------------------------------------------------
+
+#[derive(Default)]
+struct Dict {
+    next: u16,
+    shapes: HashMap<String, u16>,
+    sprites: HashMap<SymbolId, u16>,
+    buttons: HashMap<SymbolId, u16>,
+    bitmaps: HashMap<BitmapId, u16>,
+    sounds: HashMap<SoundId, u16>,
+    /// Prepared (resampled) sounds, cached by sound id.
+    prepared_sounds: HashMap<SoundId, Arc<PreparedSound>>,
+}
+
+impl Dict {
+    fn alloc(&mut self) -> u16 {
+        let id = self.next;
+        self.next = self.next.wrapping_add(1);
+        id
+    }
+}
+
+/// The whole movie: every scene's timeline, one after the other, on the root timeline.
+fn emit_movie(doc: &Document, dict: &mut Dict, defs: &mut Writer, root: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+    for scene in &doc.scenes {
+        emit_timeline(doc, &scene.timeline, dict, defs, root, report)?;
+    }
+    report.scripts_unsupported = count_scripts(doc);
+    if report.scripts_unsupported > 0 {
+        report.notes.push(format!("{} frame script(s) are not compiled in Stage 1 (native AVM2 export lands separately)", report.scripts_unsupported));
+    }
+    Ok(())
+}
+
+fn count_scripts(doc: &Document) -> u32 {
+    doc.timelines().flat_map(|tl| &tl.layers).flat_map(|l| &l.keyframes).filter(|k| k.script.is_some()).count() as u32
+}
+
+// ----- depth assignment -----------------------------------------------------------------------
+
+struct DepthMap {
+    depth: HashMap<ElementId, u16>,
+    /// Clip depth for each mask element (the highest masked depth below it).
+    clip: HashMap<ElementId, u16>,
+}
+
+/// Layer indices in depth-assignment order (lower depth first), mask-aware.
+fn depth_order(tl: &Timeline) -> Vec<usize> {
+    let n = tl.layers.len();
+    let mut order = Vec::new();
+    for i in (0..n).rev() {
+        let layer = &tl.layers[i];
+        match layer.kind {
+            LayerKind::Mask => {
+                order.push(i);
+                let j = tl.group_range(i).end;
+                for k in (i + 1..j).rev() {
+                    order.push(k);
+                }
+            }
+            LayerKind::Folder | LayerKind::Guide | LayerKind::Camera => {}
+            _ => {
+                if !is_masked(tl, i) {
+                    order.push(i);
+                }
+            }
+        }
+    }
+    order
+}
+
+/// Whether the layer at `index` sits inside a mask group.
+fn is_masked(tl: &Timeline, index: usize) -> bool {
+    tl.layers.iter().enumerate().any(|(m, mask)| m < index && mask.kind == LayerKind::Mask && tl.is_inside(index, mask.id))
+}
+
+fn collect_ids(elements: &[Arc<Element>], out: &mut Vec<ElementId>, depth: usize) {
+    for e in elements {
+        if let ElementKind::Group { members } = &e.kind
+            && depth < 32
+        {
+            for l in &members.layers {
+                for k in &l.keyframes {
+                    collect_ids(&k.elements, out, depth + 1);
+                }
+            }
+        } else {
+            out.push(e.id);
+        }
+    }
+}
+
+fn assign_depths(tl: &Timeline) -> DepthMap {
+    let mut map = DepthMap { depth: HashMap::new(), clip: HashMap::new() };
+    let mut next: u16 = 1;
+    let mut mask_top: HashMap<LayerId, u16> = HashMap::new();
+    for i in depth_order(tl) {
+        let layer = &tl.layers[i];
+        let mut ids = Vec::new();
+        for k in &layer.keyframes {
+            collect_ids(&k.elements, &mut ids, 0);
+        }
+        let mut max_here = 0u16;
+        for id in ids {
+            match map.depth.entry(id) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(next);
+                    max_here = max_here.max(next);
+                    next = next.wrapping_add(1);
+                }
+                std::collections::hash_map::Entry::Occupied(e) => max_here = max_here.max(*e.get()),
+            }
+        }
+        // If this layer is masked (its parent is a mask), note its top depth for that mask.
+        if let Some(parent) = layer.parent
+            && let Some(mask) = tl.layer(parent)
+            && mask.kind == LayerKind::Mask
+        {
+            let top = mask_top.entry(parent).or_insert(0);
+            *top = (*top).max(max_here);
+        }
+        // If this is a mask layer, its elements clip to the masked content's top depth.
+        if layer.kind == LayerKind::Mask {
+            let clip = mask_top.get(&layer.id).copied();
+            if let Some(clip) = clip {
+                for k in &layer.keyframes {
+                    let mut ids = Vec::new();
+                    collect_ids(&k.elements, &mut ids, 0);
+                    for id in ids {
+                        map.clip.insert(id, clip);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+// ----- place objects --------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq)]
+struct Placement {
+    depth: u16,
+    character: u16,
+    matrix: Affine,
+    color: ColorTransform,
+    blend: Option<u8>,
+    filters: Vec<Filter>,
+    clip: Option<u16>,
+    name: String,
+    ratio: Option<u16>,
+}
+
+fn place_object3(p: &Placement, is_move: bool) -> Vec<u8> {
+    let mut w = Writer::new();
+    let has_clip = p.clip.is_some();
+    let has_name = !p.name.is_empty();
+    let has_ratio = p.ratio.is_some();
+    let has_color = !p.color.is_identity();
+    let has_matrix = true;
+    let has_character = !is_move;
+    let has_filters = !p.filters.is_empty();
+    let blend = p.blend.filter(|&b| b != 0);
+    let has_blend = blend.is_some();
+    let flags: u32 = (u32::from(has_clip) << 14)
+        | (u32::from(has_name) << 13)
+        | (u32::from(has_ratio) << 12)
+        | (u32::from(has_color) << 11)
+        | (u32::from(has_matrix) << 10)
+        | (u32::from(has_character) << 9)
+        | (u32::from(is_move) << 8)
+        | (u32::from(has_blend) << 1)
+        | u32::from(has_filters);
+    w.u16(flags as u16);
+    w.u16(p.depth);
+    if has_character {
+        w.u16(p.character);
+    }
+    if has_matrix {
+        w.matrix(&p.matrix);
+    }
+    if has_color {
+        w.cxform_with_alpha(p.color.mul, p.color.add);
+    }
+    if has_ratio {
+        w.u16(p.ratio.unwrap_or(0));
+    }
+    if has_name {
+        w.string(&p.name);
+    }
+    if has_clip {
+        w.u16(p.clip.unwrap_or(0));
+    }
+    if has_filters {
+        w.bytes(&filter_list_body(&p.filters));
+    }
+    if has_blend {
+        w.u8(blend.unwrap_or(0));
+    }
+    tag(TAG_PLACE_OBJECT3, &w.into_bytes())
+}
+
+// ----- timeline emission ----------------------------------------------------------------------
+
+struct MorphSpan {
+    layer: usize,
+    element: ElementId,
+    start: u32,
+    end: u32,
+    char_id: u16,
+    transform: Affine,
+    color: ColorTransform,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_timeline(doc: &Document, tl: &Timeline, dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+    let n = tl.frame_count();
+    let depths = assign_depths(tl);
+    let morphs = detect_morph_spans(tl, dict, defs, report)?;
+
+    // Frame labels, by frame.
+    let mut labels: HashMap<u32, Vec<String>> = HashMap::new();
+    for layer in &tl.layers {
+        for k in &layer.keyframes {
+            if !k.label.is_empty() {
+                labels.entry(k.start).or_default().push(k.label.clone());
+            }
+        }
+    }
+
+    let mut prev: HashMap<ElementId, Placement> = HashMap::new();
+    for frame in 0..n {
+        // Emit sounds that start on this frame (event/start/stop), then stream heads.
+        emit_frame_sounds(doc, tl, frame, dict, defs, body, report)?;
+        if let Some(names) = labels.get(&frame) {
+            for name in names {
+                let mut w = Writer::new();
+                w.string(name);
+                w.u8(0); // NamedAnchorFlag
+                body.bytes(&tag(TAG_FRAME_LABEL, &w.into_bytes()));
+            }
+        }
+
+        let mut cur: HashMap<ElementId, Placement> = HashMap::new();
+        for (idx, layer) in tl.layers.iter().enumerate() {
+            if layer_skipped(tl, idx) {
+                continue;
+            }
+            let opacity = tl.layer_opacity(idx);
+            // A morph span on this layer overrides the per-frame shape evaluation.
+            if let Some(m) = morphs.iter().find(|m| m.layer == idx && frame >= m.start && frame < m.end) {
+                let duration = (m.end - m.start).max(1);
+                let ratio = ((frame - m.start) as f32 / duration as f32 * 65535.0).round() as u16;
+                let depth = depths.depth.get(&m.element).copied().unwrap_or(0);
+                let clip = depths.clip.get(&m.element).copied();
+                cur.insert(m.element, Placement {
+                    depth,
+                    character: m.char_id,
+                    matrix: m.transform,
+                    color: m.color,
+                    blend: None,
+                    filters: Vec::new(),
+                    clip,
+                    name: String::new(),
+                    ratio: Some(ratio),
+                });
+                continue;
+            }
+            if let Some((_, elements)) = evaluate_layer_elements(layer, frame) {
+                let elements = expand_groups(&elements).into_owned();
+                for el in elements {
+                    let depth = depths.depth.get(&el.id).copied().unwrap_or(0);
+                    if depth == 0 {
+                        continue;
+                    }
+                    let Some(character) = emit_element_def(doc, &el, dict, defs, report) else { continue };
+                    let mut color = el.color.transform();
+                    if opacity < 1.0 - 1e-4 {
+                        color.mul[3] *= opacity;
+                        color.add[3] *= opacity;
+                    }
+                    let (blend, filters, name) = match &el.kind {
+                        ElementKind::Symbol { blend, filters, .. } => (*blend, filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect(), el.name.clone()),
+                        ElementKind::Text(t) => (BlendMode::Normal, t.filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect(), el.name.clone()),
+                        _ => (BlendMode::Normal, Vec::new(), String::new()),
+                    };
+                    let clip = depths.clip.get(&el.id).copied();
+                    let p = Placement {
+                        depth,
+                        character,
+                        matrix: twips_matrix(&el.transform),
+                        color,
+                        blend: blend_code(blend),
+                        filters,
+                        clip,
+                        name,
+                        ratio: None,
+                    };
+                    cur.insert(el.id, p);
+                }
+            }
+        }
+
+        // Diff and emit.
+        let mut ids: HashSet<ElementId> = cur.keys().copied().collect();
+        ids.extend(prev.keys().copied());
+        for id in &ids {
+            match (cur.get(id), prev.get(id)) {
+                (Some(p), None) => body.bytes(&place_object3(p, false)),
+                (Some(p), Some(q)) if p != q => {
+                    let is_move = p.character == q.character;
+                    body.bytes(&place_object3(p, is_move));
+                }
+                (None, Some(_)) => {
+                    let mut w = Writer::new();
+                    w.u16(depths.depth.get(id).copied().unwrap_or(0));
+                    body.bytes(&tag(TAG_REMOVE_OBJECT2, &w.into_bytes()));
+                }
+                _ => {}
+            }
+        }
+        prev = cur;
+
+        body.bytes(&tag(TAG_SHOW_FRAME, &[]));
+    }
+    Ok(())
+}
+
+fn layer_skipped(tl: &Timeline, idx: usize) -> bool {
+    let l = &tl.layers[idx];
+    !l.visible || matches!(l.kind, LayerKind::Folder | LayerKind::Camera | LayerKind::Guide) || tl.hidden_by_folder(idx)
+}
+
+// ----- character definitions ------------------------------------------------------------------
+
+/// Emits the definition of `el` to `defs` and returns its character id, or `None` when it draws
+/// nothing (a camera).
+fn emit_element_def(doc: &Document, el: &Element, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
+    match &el.kind {
+        ElementKind::Shape(s) => Some(emit_shape(doc, s, dict, defs)),
+        ElementKind::Symbol { symbol, .. } => {
+            let sym = doc.symbol(*symbol)?;
+            Some(match sym.kind {
+                SymbolKind::Button => emit_button(doc, sym, dict, defs),
+                _ => emit_sprite(doc, sym, dict, defs, report),
+            })
+        }
+        ElementKind::Text(t) => Some(emit_text(t, dict, defs, report)),
+        ElementKind::Camera => None,
+        ElementKind::Group { .. } => None, // expanded earlier
+    }
+}
+
+/// A stable key for a shape's content, for deduplication.
+fn shape_key(path: &Path, fill: Option<&Paint>, stroke: Option<&Stroke>, fill_rule: FillRule) -> String {
+    format!("{}|{:?}|{:?}|{:?}", path.to_svg(), fill, stroke, fill_rule)
+}
+
+fn emit_shape(doc: &Document, s: &Shape, dict: &mut Dict, defs: &mut Writer) -> u16 {
+    let key = shape_key(&s.path, s.fill.as_ref(), s.stroke.as_ref(), s.fill_rule);
+    if let Some(&id) = dict.shapes.get(&key) {
+        return id;
+    }
+    let id = dict.alloc();
+    dict.shapes.insert(key, id);
+
+    let layers = shape_layers(s);
+    let owned: Vec<ShapeLayer<'_>> = layers.iter().map(|l| ShapeLayer { fill: l.fill.as_ref(), stroke: l.stroke.as_ref(), path: &l.path }).collect();
+    let input = ShapeInput { fill_rule: s.fill_rule, layers: owned };
+
+    let mut bitmap_char = |b: BitmapId| emit_bitmap(doc, b, dict, defs);
+    let body = shape::encode_shape4(&input, &mut bitmap_char);
+
+    let mut w = Writer::new();
+    w.u16(id);
+    w.bytes(&body);
+    defs.bytes(&tag(TAG_DEFINE_SHAPE4, &w.into_bytes()));
+    id
+}
+
+/// Owned layers of a shape, with expanded strokes for dashed or variable-width lines.
+struct OwnedLayer {
+    fill: Option<Paint>,
+    stroke: Option<Stroke>,
+    path: Arc<Path>,
+}
+
+fn shape_layers(s: &Shape) -> Vec<OwnedLayer> {
+    let mut out = Vec::new();
+    let uniform = s.stroke.as_ref().filter(|st| st.style.dash.is_none() && st.profile.is_none());
+    if let Some(fill) = &s.fill {
+        out.push(OwnedLayer { fill: Some(fill.clone()), stroke: uniform.cloned(), path: s.path.clone() });
+    } else if let Some(st) = uniform {
+        out.push(OwnedLayer { fill: None, stroke: Some(st.clone()), path: s.path.clone() });
+    }
+    if let Some(st) = &s.stroke
+        && (st.style.dash.is_some() || st.profile.is_some())
+        && let Some(outline) = expand_stroke(&s.path, st)
+    {
+        out.push(OwnedLayer { fill: Some(Paint::Solid(st.color)), stroke: None, path: Arc::new(outline) });
+    }
+    out
+}
+
+fn expand_stroke(path: &Path, stroke: &Stroke) -> Option<Path> {
+    use anicraft_doc::{Cap, Join};
+    use anicraft_geom::outline::{LineCap, LineJoin, StrokeShape, stroke_outline};
+    let cap = match stroke.style.cap {
+        Cap::Round => LineCap::Round,
+        Cap::Butt => LineCap::Butt,
+        Cap::Square => LineCap::Square,
+    };
+    let join = match stroke.style.join {
+        Join::Round => LineJoin::Round,
+        Join::Miter => LineJoin::Miter,
+        Join::Bevel => LineJoin::Bevel,
+    };
+    let dash = stroke.style.dash.as_ref().map(|d| d.pattern(stroke.width));
+    let profile = stroke.profile.as_ref();
+    let width_closure;
+    let widths: Option<&dyn Fn(f32) -> (f32, f32)> = match profile {
+        Some(p) => {
+            width_closure = |t: f32| p.at(t);
+            Some(&width_closure)
+        }
+        None => None,
+    };
+    let shape = StrokeShape {
+        half_width: stroke.width * 0.5,
+        cap,
+        join,
+        miter_limit: stroke.style.miter_limit,
+        dash: dash.as_ref().map(|(l, o)| (l.as_slice(), *o)),
+        widths,
+        to_local: None,
+        flip: false,
+    };
+    stroke_outline(path, &shape)
+}
+
+fn emit_bitmap(doc: &Document, id: BitmapId, dict: &mut Dict, defs: &mut Writer) -> u16 {
+    if let Some(&c) = dict.bitmaps.get(&id) {
+        return c;
+    }
+    let c = dict.alloc();
+    dict.bitmaps.insert(id, c);
+    if let Some(bitmap) = doc.bitmap(id)
+        && let Ok(body) = media::define_bits_lossless2(c, bitmap)
+    {
+        defs.bytes(&tag(TAG_DEFINE_BITS_LOSSLESS2, &body));
+    }
+    c
+}
+
+fn emit_text(t: &TextBlock, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> u16 {
+    let id = dict.alloc();
+    if t.kind() == anicraft_doc::TextKind::Static {
+        // Static text is drawn as vector outlines: a filled shape.
+        if !t.fills.is_empty() {
+            report.notes.push("a text block with several colours is exported in its first colour".into());
+        }
+        let fill = Paint::Solid(t.color);
+        let layers = vec![ShapeLayer { fill: Some(&fill), stroke: None, path: &t.outline }];
+        let input = ShapeInput { fill_rule: FillRule::NonZero, layers };
+        let body = shape::encode_shape4(&input, &mut |_: BitmapId| 0);
+        let mut w = Writer::new();
+        w.u16(id);
+        w.bytes(&body);
+        defs.bytes(&tag(TAG_DEFINE_SHAPE4, &w.into_bytes()));
+    } else {
+        report.notes.push("a dynamic or input text field uses a device font (font embedding is not yet exported)".into());
+        let variable = t.field.as_ref().map_or("", |f| f.variable.as_str());
+        let body = define_edit_text(id, variable, t);
+        defs.bytes(&tag(TAG_DEFINE_EDIT_TEXT, &body));
+    }
+    id
+}
+
+fn emit_sprite(doc: &Document, sym: &Symbol, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> u16 {
+    if let Some(&id) = dict.sprites.get(&sym.id) {
+        return id;
+    }
+    let id = dict.alloc();
+    dict.sprites.insert(sym.id, id);
+
+    let mut body = Writer::new();
+    emit_timeline(doc, &sym.timeline, dict, defs, &mut body, report).ok();
+
+    // A Graphic symbol with a scaling grid.
+    if let Some(grid) = sym.scale_grid {
+        let mut w = Writer::new();
+        w.u16(id);
+        w.rect(twips(grid.left), twips(grid.right), twips(grid.top), twips(grid.bottom));
+        defs.bytes(&tag(TAG_DEFINE_SCALING_GRID, &w.into_bytes()));
+    }
+
+    let mut body = body.into_bytes();
+    body.extend_from_slice(&tag(TAG_END, &[]));
+    let mut w = Writer::new();
+    w.u16(id);
+    w.u16(sym.timeline.frame_count().min(u16::MAX as u32) as u16);
+    w.bytes(&body);
+    defs.bytes(&tag(TAG_DEFINE_SPRITE, &w.into_bytes()));
+    id
+}
+
+fn emit_button(doc: &Document, sym: &Symbol, dict: &mut Dict, defs: &mut Writer) -> u16 {
+    if let Some(&id) = dict.buttons.get(&sym.id) {
+        return id;
+    }
+    let id = dict.alloc();
+    dict.buttons.insert(sym.id, id);
+
+    // A button's timeline frames 0..4 are Up, Over, Down, Hit.
+    let mut w = Writer::new();
+    w.u16(id);
+    w.bits(0, 7); // reserved flags
+    w.bit(false); // TrackAsMenu
+    w.u16(0); // ActionOffset (no button actions)
+    for (state, flag_bit) in [(0u32, 0u8), (1, 1), (2, 2), (3, 3)] {
+        if state >= sym.timeline.frame_count() {
+            continue;
+        }
+        emit_button_state(doc, &sym.timeline, state, flag_bit, dict, defs, &mut w);
+    }
+    w.u8(0); // end of button records
+    defs.bytes(&tag(TAG_DEFINE_BUTTON2, &w.into_bytes()));
+    id
+}
+
+fn emit_button_state(doc: &Document, tl: &Timeline, frame: u32, flag_bit: u8, dict: &mut Dict, defs: &mut Writer, w: &mut Writer) {
+    let depths = assign_depths(tl);
+    let mut placements: Vec<Placement> = Vec::new();
+    for (idx, layer) in tl.layers.iter().enumerate() {
+        if layer_skipped(tl, idx) {
+            continue;
+        }
+        if let Some((_, elements)) = evaluate_layer_elements(layer, frame) {
+            for el in expand_groups(&elements).into_owned() {
+                let Some(depth) = depths.depth.get(&el.id).copied() else { continue };
+                if let ElementKind::Shape(s) = &el.kind {
+                    let char_id = emit_shape(doc, s, dict, defs);
+                    placements.push(Placement {
+                        depth,
+                        character: char_id,
+                        matrix: twips_matrix(&el.transform),
+                        color: el.color.transform(),
+                        blend: None,
+                        filters: Vec::new(),
+                        clip: None,
+                        name: String::new(),
+                        ratio: None,
+                    });
+                }
+            }
+        }
+    }
+    // Button records are listed in depth order.
+    placements.sort_by_key(|p| p.depth);
+    for p in placements {
+        let flag = 1u8 << flag_bit;
+        w.bits(0, 2); // reserved
+        w.bit(false); // ButtonHasBlendMode
+        w.bit(false); // ButtonHasFilterList
+        w.bit(flag & 0b1000 != 0); // Hit
+        w.bit(flag & 0b0100 != 0); // Down
+        w.bit(flag & 0b0010 != 0); // Over
+        w.bit(flag & 0b0001 != 0); // Up
+        w.u16(p.character);
+        w.u16(p.depth);
+        w.matrix(&p.matrix);
+        w.cxform_with_alpha(p.color.mul, p.color.add);
+    }
+}
+
+// ----- morph shapes ---------------------------------------------------------------------------
+
+/// Emits morph definitions and returns the spans, or a per-frame fallback (empty spans).
+fn detect_morph_spans(tl: &Timeline, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Result<Vec<MorphSpan>, String> {
+    let mut spans = Vec::new();
+    for (idx, layer) in tl.layers.iter().enumerate() {
+        for (ki, kf) in layer.keyframes.iter().enumerate() {
+            let Some(tween) = &kf.tween else { continue };
+            if tween.kind != TweenKind::Shape {
+                continue;
+            }
+            let Some(next) = layer.keyframes.get(ki + 1) else { continue };
+            if next.start != kf.end() {
+                continue;
+            }
+            let Some((start_shape, end_shape)) = morphable(kf, next) else {
+                report.notes.push("a shape tween whose contours don't align is exported as per-frame keyframes".into());
+                continue;
+            };
+            let el = &kf.elements[0];
+            let id = dict.alloc();
+            emit_morph(id, start_shape, end_shape, defs);
+            spans.push(MorphSpan {
+                layer: idx,
+                element: el.id,
+                start: kf.start,
+                end: kf.end(),
+                char_id: id,
+                transform: twips_matrix(&el.transform),
+                color: el.color.transform(),
+            });
+        }
+    }
+    Ok(spans)
+}
+
+fn morphable<'a>(kf: &'a anicraft_doc::Keyframe, next: &'a anicraft_doc::Keyframe) -> Option<(&'a Shape, &'a Shape)> {
+    if kf.elements.len() != 1 || next.elements.len() != 1 {
+        return None;
+    }
+    let (ElementKind::Shape(a), ElementKind::Shape(b)) = (&kf.elements[0].kind, &next.elements[0].kind) else { return None };
+    let fill_ok = |s: &Shape| matches!(&s.fill, None | Some(Paint::Solid(_)));
+    if a.stroke.is_some() || b.stroke.is_some() || !fill_ok(a) || !fill_ok(b) {
+        return None;
+    }
+    morph_edges(&a.path, &b.path)?;
+    Some((a, b))
+}
+
+fn emit_morph(id: u16, start: &Shape, end: &Shape, defs: &mut Writer) {
+    let Some((start_edges, end_edges, sb, eb)) = morph_edges(&start.path, &end.path) else { return };
+
+    // Fill styles first (before the Offset field, which points past them).
+    let mut fill_buf = Writer::new();
+    match (&start.fill, &end.fill) {
+        (Some(Paint::Solid(a)), Some(Paint::Solid(b))) => {
+            fill_buf.u8(1);
+            fill_buf.u8(0x00); // solid
+            fill_buf.rgba(*a);
+            fill_buf.rgba(*b);
+        }
+        _ => fill_buf.u8(0),
+    }
+    let mut line_buf = Writer::new();
+    line_buf.u8(0);
+
+    // Start and end edges each carry a fill-bits / line-bits header.
+    let mut start_full = Writer::new();
+    start_full.bits(1, 4);
+    start_full.bits(1, 4);
+    start_full.bytes(&start_edges);
+    let start_full = start_full.into_bytes();
+    let mut end_full = Writer::new();
+    end_full.bits(1, 4);
+    end_full.bits(1, 4);
+    end_full.bytes(&end_edges);
+    let end_full = end_full.into_bytes();
+
+    // Offset = bytes from after this field to EndEdges.
+    let offset = fill_buf.as_bytes().len() + line_buf.as_bytes().len() + start_full.len();
+
+    let mut w = Writer::new();
+    w.u16(id);
+    write_rect(&mut w, sb);
+    write_rect(&mut w, eb);
+    write_rect(&mut w, sb);
+    write_rect(&mut w, eb);
+    w.bits(0, 6);
+    w.bit(false); // UsesNonScalingStrokes
+    w.bit(false); // UsesScalingStrokes
+    w.u32(offset as u32);
+    w.bytes(fill_buf.as_bytes());
+    w.bytes(line_buf.as_bytes());
+    w.bytes(&start_full);
+    w.bytes(&end_full);
+    defs.bytes(&tag(TAG_DEFINE_MORPH_SHAPE2, &w.into_bytes()));
+}
+
+fn write_rect(w: &mut Writer, r: Rect) {
+    let r = if r.is_empty() || !r.min.is_finite() || !r.max.is_finite() { Rect::new(0.0, 0.0, 0.0, 0.0) } else { r };
+    w.rect(twips(r.min.x), twips(r.max.x), twips(r.min.y), twips(r.max.y));
+}
+
+/// Parallel edge streams for a morph, or `None` when the two paths don't align.
+fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect)> {
+    if start.cmds.len() != end.cmds.len() {
+        return None;
+    }
+    if !start.cmds.iter().zip(&end.cmds).all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b)) {
+        return None;
+    }
+    let mut sw = Writer::new();
+    let mut ew = Writer::new();
+    let mut ps = (0i32, 0i32);
+    let mut pe = (0i32, 0i32);
+    let mut first = true;
+    for (a, b) in start.cmds.iter().zip(&end.cmds) {
+        match (a, b) {
+            (PathCmd::MoveTo(p), PathCmd::MoveTo(q)) => {
+                let (sx, sy) = (twips(p.x), twips(p.y));
+                let (ex, ey) = (twips(q.x), twips(q.y));
+                let (sdx, sdy) = (sx - ps.0, sy - ps.1);
+                let (edx, edy) = (ex - pe.0, ey - pe.1);
+                let nb = signed_bits_of(&[sdx, sdy, edx, edy]).max(1);
+                morph_move(&mut sw, sdx, sdy, nb, first);
+                morph_move(&mut ew, edx, edy, nb, false);
+                first = false;
+                ps = (sx, sy);
+                pe = (ex, ey);
+            }
+            (PathCmd::LineTo(p), PathCmd::LineTo(q)) => {
+                let (sx, sy) = (twips(p.x), twips(p.y));
+                let (ex, ey) = (twips(q.x), twips(q.y));
+                let (sdx, sdy) = (sx - ps.0, sy - ps.1);
+                let (edx, edy) = (ex - pe.0, ey - pe.1);
+                morph_straight(&mut sw, &mut ew, sdx, sdy, edx, edy);
+                ps = (sx, sy);
+                pe = (ex, ey);
+            }
+            (PathCmd::QuadTo(c, p), PathCmd::QuadTo(d, q)) => {
+                let (scx, scy) = (twips(c.x), twips(c.y));
+                let (sax, say) = (twips(p.x), twips(p.y));
+                let (ecx, ecy) = (twips(d.x), twips(d.y));
+                let (eax, eay) = (twips(q.x), twips(q.y));
+                morph_curve(&mut sw, &mut ew, scx - ps.0, scy - ps.1, sax - ps.0, say - ps.1, ecx - pe.0, ecy - pe.1, eax - pe.0, eay - pe.1);
+                ps = (sax, say);
+                pe = (eax, eay);
+            }
+            (PathCmd::CubicTo(c1, c2, p), PathCmd::CubicTo(d1, d2, q)) => {
+                let s_quads = cubic_quads(ps, c1, c2, p);
+                let e_quads = cubic_quads(pe, d1, d2, q);
+                if s_quads.len() != e_quads.len() {
+                    return None;
+                }
+                for (sq, eq) in s_quads.iter().zip(&e_quads) {
+                    let (qx, qy) = (sq.control.x.round() as i32, sq.control.y.round() as i32);
+                    let (ax, ay) = (sq.end.x.round() as i32, sq.end.y.round() as i32);
+                    let (eqx, eqy) = (eq.control.x.round() as i32, eq.control.y.round() as i32);
+                    let (eax, eay) = (eq.end.x.round() as i32, eq.end.y.round() as i32);
+                    morph_curve(&mut sw, &mut ew, qx - ps.0, qy - ps.1, ax - ps.0, ay - ps.1, eqx - pe.0, eqy - pe.1, eax - pe.0, eay - pe.1);
+                    ps = (ax, ay);
+                    pe = (eax, eay);
+                }
+            }
+            (PathCmd::Close, PathCmd::Close) => {}
+            _ => return None,
+        }
+    }
+    sw.bits(0, 6);
+    ew.bits(0, 6);
+    Some((sw.into_bytes(), ew.into_bytes(), start.bounds(), end.bounds()))
+}
+
+fn cubic_quads(pen: (i32, i32), c1: &Vec2, c2: &Vec2, p: &Vec2) -> Vec<crate::cubic::Quad> {
+    let mut out = Vec::new();
+    crate::cubic::cubic_to_quads(
+        Vec2::new(pen.0 as f32, pen.1 as f32),
+        Vec2::new(twips(c1.x) as f32, twips(c1.y) as f32),
+        Vec2::new(twips(c2.x) as f32, twips(c2.y) as f32),
+        Vec2::new(twips(p.x) as f32, twips(p.y) as f32),
+        0.25,
+        &mut out,
+    );
+    out
+}
+
+fn morph_move(w: &mut Writer, dx: i32, dy: i32, nb: u32, with_fill: bool) {
+    w.bit(false); // TypeFlag
+    w.bit(false); // StateNewStyles
+    w.bit(false); // StateLineStyle
+    w.bit(false); // StateFillStyle1
+    w.bit(with_fill); // StateFillStyle0
+    w.bit(true); // StateMoveTo
+    w.bits(nb, 5);
+    w.sbits(dx, nb);
+    w.sbits(dy, nb);
+    if with_fill {
+        w.bits(1, 1); // FillStyle0 = 1
+    }
+}
+
+fn morph_straight(sw: &mut Writer, ew: &mut Writer, sdx: i32, sdy: i32, edx: i32, edy: i32) {
+    let nb = signed_bits_of(&[sdx, sdy, edx, edy]).max(2);
+    sw.bit(true);
+    sw.bit(true);
+    sw.bits(nb - 2, 4);
+    sw.bit(true);
+    sw.sbits(sdx, nb);
+    sw.sbits(sdy, nb);
+    ew.bit(true);
+    ew.bit(true);
+    ew.bits(nb - 2, 4);
+    ew.bit(true);
+    ew.sbits(edx, nb);
+    ew.sbits(edy, nb);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn morph_curve(sw: &mut Writer, ew: &mut Writer, scx: i32, scy: i32, sax: i32, say: i32, ecx: i32, ecy: i32, eax: i32, eay: i32) {
+    let nb = signed_bits_of(&[scx, scy, sax, say, ecx, ecy, eax, eay]).max(2);
+    sw.bit(true);
+    sw.bit(false);
+    sw.bits(nb - 2, 4);
+    sw.sbits(scx, nb);
+    sw.sbits(scy, nb);
+    sw.sbits(sax, nb);
+    sw.sbits(say, nb);
+    ew.bit(true);
+    ew.bit(false);
+    ew.bits(nb - 2, 4);
+    ew.sbits(ecx, nb);
+    ew.sbits(ecy, nb);
+    ew.sbits(eax, nb);
+    ew.sbits(eay, nb);
+}
+
+// ----- sounds ---------------------------------------------------------------------------------
+
+fn emit_frame_sounds(doc: &Document, tl: &Timeline, frame: u32, dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+    for layer in &tl.layers {
+        if layer_skipped(tl, tl.layers.iter().position(|l| l.id == layer.id).unwrap_or(0)) {
+            continue;
+        }
+        for k in &layer.keyframes {
+            let Some(fs) = &k.sound else { continue };
+            let Some(sound) = doc.sound(fs.sound) else { continue };
+            if fs.sync == SoundSync::Stream {
+                // A stream sound plays over its keyframe's whole span.
+                if frame >= k.start && frame < k.end() {
+                    emit_stream(doc, fs, sound, k, frame, dict, body, report)?;
+                }
+            } else if k.start == frame {
+                let c = sound_char(doc, fs.sound, dict, defs, report)?;
+                body.bytes(&tag(TAG_START_SOUND, &media::start_sound(c, fs.sync, fs.repeat, fs.looping)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sound_char(doc: &Document, id: SoundId, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Result<u16, String> {
+    if let Some(&c) = dict.sounds.get(&id) {
+        return Ok(c);
+    }
+    let c = dict.alloc();
+    dict.sounds.insert(id, c);
+    let prepared = match dict.prepared_sounds.get(&id) {
+        Some(p) => p.clone(),
+        None => {
+            let sound = doc.sound(id).ok_or_else(|| "missing sound".to_string())?;
+            match media::prepare_sound(sound) {
+                Ok(p) => {
+                    let p = Arc::new(p);
+                    dict.prepared_sounds.insert(id, p.clone());
+                    p
+                }
+                Err(e) => {
+                    report.notes.push(e);
+                    return Ok(c);
+                }
+            }
+        }
+    };
+    let body = media::define_sound(c, &prepared);
+    defs.bytes(&tag(TAG_DEFINE_SOUND, &body));
+    Ok(c)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_stream(doc: &Document, fs: &anicraft_doc::FrameSound, sound: &Sound, k: &anicraft_doc::Keyframe, frame: u32, dict: &mut Dict, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+    let prepared = match dict.prepared_sounds.get(&fs.sound) {
+        Some(p) => p.clone(),
+        None => {
+            match media::prepare_sound(sound) {
+                Ok(p) => {
+                    let p = Arc::new(p);
+                    dict.prepared_sounds.insert(fs.sound, p.clone());
+                    p
+                }
+                Err(e) => {
+                    report.notes.push(e);
+                    return Ok(());
+                }
+            }
+        }
+    };
+    let fps = doc.stage.fps.clamp(1.0, 240.0);
+    let samples_per_frame = (prepared.rate as f32 / fps).round().clamp(1.0, f32::from(u16::MAX)) as u16;
+    let channels = u32::from(prepared.channels);
+    let bytes_per_frame = u32::from(samples_per_frame) * 2 * channels;
+
+    // The head is declared once, at the stream's first frame.
+    if frame == k.start {
+        body.bytes(&tag(TAG_SOUND_STREAM_HEAD2, &media::sound_stream_head(&prepared, samples_per_frame)));
+    }
+    let offset = u64::from(frame - k.start) * u64::from(bytes_per_frame);
+    let start = (offset.min(prepared.pcm16.len() as u64)) as usize;
+    let end = (start.saturating_add(bytes_per_frame as usize)).min(prepared.pcm16.len());
+    if end > start {
+        body.bytes(&tag(TAG_SOUND_STREAM_BLOCK, &media::sound_stream_block(&prepared.pcm16[start..end])));
+    }
+    let _ = report;
+    Ok(())
+}

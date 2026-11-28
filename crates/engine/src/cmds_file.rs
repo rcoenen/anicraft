@@ -120,6 +120,15 @@ pub fn specs() -> Vec<CommandSpec> {
             mutates: false,
             run: export_html,
         },
+        CommandSpec {
+            id: "file.export_swf",
+            label: "Export Movie (SWF)…",
+            menu: "File/Export",
+            shortcut: None,
+            params: "{path (.swf), compress? (default true: zlib CWS; false: FWS), version? (default 10), use_network? (default false: local playback)} → a SWF v10+ movie (shapes, symbols, tweens, masks, filters, text, bitmaps and sound; ADR 0135)",
+            mutates: false,
+            run: export_swf,
+        },
         CommandSpec { id: "edit.undo", label: "Undo", menu: "Edit", shortcut: Some("Ctrl+Z"), params: "{}", mutates: false, run: |s, _| s.undo() },
         CommandSpec { id: "edit.redo", label: "Redo", menu: "Edit", shortcut: Some("Ctrl+Y"), params: "{}", mutates: false, run: |s, _| s.redo() },
         CommandSpec {
@@ -1018,6 +1027,29 @@ fn export_html(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// The movie as a SWF v10+ file (ADR 0135): shapes, symbols, tweens, masks, filters, text,
+/// bitmaps and sound, written through `vfs`. Every downgraded or skipped feature is named in
+/// the result (AGENTS.md rule 15).
+fn export_swf(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = PathBuf::from(str_req(p, "path")?);
+    let opts = anicraft_swf::ExportOptions {
+        compress: opt_bool(p, "compress")?.unwrap_or(true),
+        version: opt_u32(p, "version")?.unwrap_or(10).clamp(10, 255) as u8,
+        use_network: opt_bool(p, "use_network")?.unwrap_or(false),
+    };
+    let out = anicraft_swf::export(&s.doc, &opts).map_err(EngineError::Format)?;
+    crate::vfs::write(&path, &out.swf)?;
+    Ok(json!({
+        "written": path.display().to_string(),
+        "bytes": out.report.bytes,
+        "frames": out.report.frames,
+        "characters": out.report.characters,
+        "scripts_unsupported": out.report.scripts_unsupported,
+        "report": out.report.notes.join(" "),
+        "notes": out.report.notes,
+    }))
+}
+
 fn export_gif(s: &mut Session, p: &Value) -> Result<Value> {
     let path = PathBuf::from(str_req(p, "path")?);
     // The whole movie: every scene in order.
@@ -1080,6 +1112,29 @@ fn set_stage(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `file.export_swf` writes a valid CWS (or FWS) file and changes nothing (ADR 0135).
+    #[test]
+    fn export_swf_writes_a_valid_file() {
+        std::thread::spawn(|| {
+            crate::vfs::use_memory();
+            let mut s = Session::new(anicraft_doc::sample::demo());
+            let info = s.info();
+            let v = s.execute("file.export_swf", &json!({"path": "movie.swf"})).unwrap();
+            assert_eq!(v["written"], "movie.swf");
+            assert!(v["bytes"].as_u64().unwrap() > 8);
+            assert!(v["characters"].as_u64().unwrap() > 0);
+            let data = crate::vfs::read(std::path::Path::new("movie.swf")).unwrap();
+            assert_eq!(&data[0..3], b"CWS");
+            assert_eq!(s.info(), info, "exporting changes nothing");
+            // Uncompressed.
+            s.execute("file.export_swf", &json!({"path": "movie2.swf", "compress": false})).unwrap();
+            let data = crate::vfs::read(std::path::Path::new("movie2.swf")).unwrap();
+            assert_eq!(&data[0..3], b"FWS");
+        })
+        .join()
+        .unwrap();
+    }
 
     /// #504: one SVG per movie frame, each the same as Export Frame as SVG gives.
     #[test]

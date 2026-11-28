@@ -24,6 +24,7 @@ anicraft-render = { path = "crates/render" }
 anicraft-engine = { path = "crates/engine" }
 anicraft-xfl = { path = "crates/xfl" }
 anicraft-fla = { path = "crates/fla" }
+anicraft-swf = { path = "crates/swf" }
 anicraft-xml = { path = "crates/xml" }
 anicraft-flamedia = { path = "crates/flamedia" }
 anicraft-svg = { path = "crates/svg" }

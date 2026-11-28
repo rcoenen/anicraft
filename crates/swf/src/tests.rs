@@ -1,0 +1,151 @@
+//! Round-trip tests: export a document, parse the result structurally, and verify headers,
+//! tag framing, and shape edge structure.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use anicraft_doc::{
+    BlendMode, Cap, ColorEffect, Dash, Document, Element, ElementId, ElementKind, Join, Keyframe, Layer, LayerId,
+    LoopMode, Paint, Rgba, Shape, Stage, Stroke, StrokeStyle, Symbol, SymbolId, SymbolKind, Timeline,
+};
+use anicraft_geom::{Affine as GeomAffine, FillRule, Path as GeomPath, Vec2};
+
+use crate::export::{ExportOptions, export};
+use crate::reader::{parse, shape_edges};
+
+const DEFINE_SHAPE4: u16 = 83;
+const DEFINE_SPRITE: u16 = 39;
+const PLACE_OBJECT3: u16 = 70;
+const FILE_ATTRIBUTES: u16 = 69;
+
+fn make_doc() -> Document {
+    Document { stage: Stage { width: 550, height: 400, fps: 24.0, background: Rgba::WHITE }, ..Document::default() }
+}
+
+fn add_shape(doc: &mut Document, path: GeomPath, fill: Option<Paint>, stroke: Option<Stroke>) {
+    let shape = Shape { path: Arc::new(path), fill, stroke, fill_rule: FillRule::NonZero, merge: false, warp: None };
+    let el = Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) };
+    let tl = doc.timeline_mut(0);
+    let layer = Arc::make_mut(&mut tl.layers[0]);
+    let kf = Arc::make_mut(&mut layer.keyframes[0]);
+    kf.elements.push(Arc::new(el));
+}
+
+fn set_frames(doc: &mut Document, n: u32) {
+    let tl = doc.timeline_mut(0);
+    let layer = Arc::make_mut(&mut tl.layers[0]);
+    Arc::make_mut(&mut layer.keyframes[0]).duration = n;
+}
+
+fn export_doc(doc: &Document, compress: bool) -> Vec<u8> {
+    export(doc, &ExportOptions { compress, version: 10, use_network: false }).expect("export").swf
+}
+
+#[test]
+fn a_minimal_movie_exports_a_compressed_swf_with_as3() {
+    let mut doc = make_doc();
+    set_frames(&mut doc, 12);
+    let data = export_doc(&doc, true);
+    assert_eq!(&data[0..3], b"CWS");
+    assert!(data[3] >= 10);
+    let swf = parse(&data).expect("parse");
+    assert_eq!(swf.version, 10);
+    assert_eq!(swf.frame_rate, 24 * 256);
+    assert_eq!(swf.frame_count, 12);
+    // FileAttributes sets ActionScript3 (0x0800_0000).
+    let fa = swf.tags.iter().find(|(c, _)| *c == FILE_ATTRIBUTES).expect("FileAttributes");
+    assert_eq!(fa.1, vec![0x08, 0x00, 0x00, 0x00]);
+    // Ends with End.
+    assert_eq!(swf.tags.last().map(|(c, _)| *c), Some(0));
+}
+
+#[test]
+fn uncompressed_movie_declares_its_exact_length() {
+    let doc = make_doc();
+    let data = export_doc(&doc, false);
+    assert_eq!(&data[0..3], b"FWS");
+    let declared = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    assert_eq!(declared, data.len());
+    parse(&data).expect("parse");
+}
+
+#[test]
+fn a_cubic_shape_exports_quadratic_edges() {
+    let mut doc = make_doc();
+    // A circle drawn with cubic arcs.
+    add_shape(&mut doc, GeomPath::ellipse(0.0, 0.0, 80.0, 80.0), Some(Paint::Solid(Rgba::hex(0xff0000))), None);
+    let data = export_doc(&doc, true);
+    let swf = parse(&data).expect("parse");
+    let shape = swf.tags.iter().find(|(c, _)| *c == DEFINE_SHAPE4).expect("DefineShape4");
+    // Body is ShapeId (2 bytes) then the shape records.
+    let (straight, curved, _moves) = shape_edges(&shape.1[2..]).expect("shape edges");
+    assert!(curved > 0, "a cubic ellipse subdivides into quadratic curves: {straight} straight, {curved} curved");
+}
+
+#[test]
+fn a_rect_exports_straight_edges() {
+    let mut doc = make_doc();
+    add_shape(&mut doc, GeomPath::rect(0.0, 0.0, 100.0, 100.0), Some(Paint::Solid(Rgba::hex(0x00ff00))), None);
+    let data = export_doc(&doc, true);
+    let swf = parse(&data).expect("parse");
+    let shape = swf.tags.iter().find(|(c, _)| *c == DEFINE_SHAPE4).expect("DefineShape4");
+    let (straight, curved, _) = shape_edges(&shape.1[2..]).expect("shape edges");
+    assert_eq!(straight, 3, "a rectangle is MoveTo + 3 lines + close");
+    assert_eq!(curved, 0);
+}
+
+#[test]
+fn a_dashed_stroke_expands_to_a_filled_shape() {
+    let mut doc = make_doc();
+    let style = StrokeStyle { cap: Cap::Round, join: Join::Round, miter_limit: 3.0, dash: Dash::dashed(6.0, 3.0) };
+    let stroke = Stroke::new(Rgba::hex(0x0000ff), 4.0).with_style(style);
+    add_shape(&mut doc, GeomPath::line(Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)), None, Some(stroke));
+    let data = export_doc(&doc, true);
+    let swf = parse(&data).expect("parse");
+    // The expanded outline is a filled shape (no line style). We only check it parses and has a shape.
+    let shapes: Vec<_> = swf.tags.iter().filter(|(c, _)| *c == DEFINE_SHAPE4).collect();
+    assert!(!shapes.is_empty());
+    for (_, body) in &shapes {
+        shape_edges(&body[2..]).expect("expanded stroke outline parses");
+    }
+}
+
+#[test]
+fn a_nested_movie_clip_exports_a_sprite_and_place_object() {
+    let mut doc = make_doc();
+    // A symbol containing one shape.
+    let sid = SymbolId(doc.alloc_id());
+    let mut layer = Layer::new(LayerId(doc.alloc_id()), "Layer 1");
+    let shape = Shape { path: Arc::new(GeomPath::rect(0.0, 0.0, 50.0, 50.0)), fill: Some(Paint::Solid(Rgba::hex(0xff8800))), stroke: None, fill_rule: FillRule::NonZero, merge: false, warp: None };
+    layer.keyframes[0] = Arc::new(Keyframe { start: 0, duration: 1, elements: vec![Arc::new(Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) })], tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Default::default() });
+    let symbol = Symbol { id: sid, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline { layers: vec![Arc::new(layer)] } };
+    doc.library.push(Arc::new(symbol));
+
+    // Place the symbol on the stage.
+    let el_id = ElementId(doc.alloc_id());
+    let tl = doc.timeline_mut(0);
+    let layer = Arc::make_mut(&mut tl.layers[0]);
+    let kf = Arc::make_mut(&mut layer.keyframes[0]);
+    kf.elements.push(Arc::new(Element {
+        id: el_id,
+        name: "hero".into(),
+        transform: GeomAffine::translate(10.0, 20.0),
+        color: ColorEffect::None,
+        kind: ElementKind::Symbol { symbol: sid, loop_mode: LoopMode::Loop, first_frame: 0, blend: BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None },
+    }));
+
+    let data = export_doc(&doc, true);
+    let swf = parse(&data).expect("parse");
+    assert!(swf.tags.iter().any(|(c, _)| *c == DEFINE_SPRITE), "a DefineSprite for the symbol");
+    assert!(swf.tags.iter().any(|(c, _)| *c == PLACE_OBJECT3), "a PlaceObject3 for the instance");
+}
+
+#[test]
+fn export_is_deterministic() {
+    let mut doc = make_doc();
+    set_frames(&mut doc, 5);
+    add_shape(&mut doc, GeomPath::rounded_rect(0.0, 0.0, 90.0, 60.0, 8.0), Some(Paint::Solid(Rgba::hex(0x336699))), None);
+    let a = export_doc(&doc, true);
+    let b = export_doc(&doc, true);
+    assert_eq!(a, b);
+}

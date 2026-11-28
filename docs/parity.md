@@ -46,18 +46,18 @@ AniCraft is an independent, open-source project, and is not affiliated with or e
 | Sound | 10 | 3 | 4 | 0 |
 | Video | 2 | 2 | 2 | 2 |
 | Interactivity and scripting | 6 | 4 | 5 | 3 |
-| Publishing and export | 11 | 2 | 3 | 7 |
+| Publishing and export | 11 | 3 | 3 | 6 |
 | Import formats | 6 | 2 | 7 | 2 |
 | Assets and sharing | 4 | 1 | 2 | 4 |
 | Accessibility | 4 | 2 | 1 | 0 |
 | Preferences and shortcuts | 6 | 2 | 0 | 1 |
 | Automation | 4 | 2 | 1 | 1 |
-| **All** | **198** | **53** | **70** | **27** |
+| **All** | **198** | **54** | **70** | **26** |
 
 The counts are of the rows below, so they weigh a small feature like a large one. The backlog,
 not this table, says what matters most.
 
-**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 0 yes, 0 no (window 0, os 0, engine-gap 0), 0 partial, 348 unknown.**
+**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 1 yes, 0 no (window 0, os 0, engine-gap 0), 0 partial, 347 unknown.**
 The **Headless** column at the end of each table says whether `anicraft-cli` and its MCP server (`anicraft-cli mcp`) can do the feature without the desktop window. An empty cell is `unknown`, the starting value. A row can be `yes` only when it cites a command id from the registry the CLI and the MCP server load (see the [command reference](guide/reference/commands.md)); no row is marked `yes` yet (a few rows already cite ids, such as `align.match_width`, and can be checked first), and `yes` is never written without one. A checked row that isn't reachable says `no (<reach>)` or `partial (<reach>)`, where the reach is `window` (needs the desktop window, a dialog or the pointer), `os` (needs an OS or online service the engine doesn't wrap) or `engine-gap` (could be a command, isn't one yet). A `partial` row's notes also say which part a headless client can do. Update the counts here when you mark rows.
 
 ## Workspace and panels
@@ -425,7 +425,7 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 | Animated PNG and WebP | **ours** | [ADR 0063](adr/0063-animated-png-and-webp-export.md). Lossy WebP is missing: no permissive encoder exists. |
 | Lottie | **ours** | [ADR 0089](adr/0089-lottie-keyframes-and-eases.md). |
 | Audio file | **done** | WAV. |
-| SWF | **won't do** | The player is retired and blocked by browsers. Artwork from SWF files is a separate question: see Import. |
+| SWF | **partial** | Stage 1 visual and timeline export (`file.export_swf`, [ADR 0135](adr/0135-swf-and-actionscript-3-export.md)): shapes, symbols, tweens, masks, filters, text, bitmaps and sound. ActionScript 3.0 compilation (AVM2 `DoABC`, then an external compiler) lands in its own branches. | `yes` (`file.export_swf`) |
 | Projectors (stand-alone players) | **won't do** | Retired with the player. |
 | Desktop and mobile app packages | **won't do** | A proprietary runtime. |
 | WebGL and glTF documents | **won't do** for now | The reference app kept them in beta; the HTML canvas page covers the web. |

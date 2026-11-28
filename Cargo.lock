@@ -317,6 +317,7 @@ dependencies = [
  "anicraft-plugins",
  "anicraft-render",
  "anicraft-svg",
+ "anicraft-swf",
  "anicraft-text",
  "anicraft-xfl",
  "anicraft-xml",
@@ -432,6 +433,19 @@ dependencies = [
  "anicraft-xml",
  "craft-svg",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "anicraft-swf"
+version = "0.3.0"
+dependencies = [
+ "anicraft-actions",
+ "anicraft-audio",
+ "anicraft-doc",
+ "anicraft-geom",
+ "anicraft-text",
+ "miniz_oxide 0.8.9",
+ "serde_json",
 ]
 
 [[package]]
