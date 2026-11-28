@@ -456,6 +456,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "anicraft-swf-as3c"
+version = "0.3.0"
+dependencies = [
+ "anicraft-doc",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b67b9f90c50091a3090f93fa054c34e409edba11)",
+ "craft-zip",
+ "miniz_oxide 0.8.9",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "anicraft-text"
 version = "0.3.0"
 dependencies = [

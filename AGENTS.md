@@ -83,6 +83,7 @@ crates/xfl      L2  XFL/FLA import with its own XML and zip readers (ADR 0009)
 crates/svg      L2  SVG import; clips and masks become mask layers
 crates/fla      L2  Legacy Flash 8–CS4 .fla import, its container read by craft-cfb (ADR 0120)
 crates/swf      L2  SWF v10+ (FWS/CWS) writer and document-to-SWF export (ADR 0135)
+crates/swf-as3c L2  External AS3 compiler orchestration and SWC asset packaging (ADR 0135)
 crates/engine   L3  Session, undo, command registry, .anicraft format
 crates/gpu      L3  wgpu stage renderer, the default (ADR 0019, 0029, 0032)
 crates/cli      L4  anicraft-cli, including serve and mcp
