@@ -199,8 +199,8 @@ pub fn symbol_meta(contents: &[u8], after: usize) -> Option<(ItemId, Option<Stri
     r.expect(1)?;
     let (parent, _) = r.identity()?;
     let linkage = (|| {
-        r.expect(0)?;
-        r.expect(7)?;
+        let _flags = r.u32()?;
+        let _ver = r.u32()?;
         r.u8()?;
         let id_str = r.string()?;
         let class_str = r.string()?;
