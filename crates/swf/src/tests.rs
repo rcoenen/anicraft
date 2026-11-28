@@ -89,9 +89,48 @@ fn a_rect_exports_straight_edges() {
     let data = export_doc(&doc, true);
     let swf = parse(&data).expect("parse");
     let shape = swf.tags.iter().find(|(c, _)| *c == DEFINE_SHAPE4).expect("DefineShape4");
+    let char_id = u16::from_le_bytes([shape.1[0], shape.1[1]]);
+    assert!(char_id >= 1, "SWF character IDs are 1-based (0 is root)");
     let (straight, curved, _) = shape_edges(&shape.1[2..]).expect("shape edges");
-    assert_eq!(straight, 3, "a rectangle is MoveTo + 3 lines + close");
+    assert_eq!(straight, 4, "a closed rectangle emits 4 straight edges");
     assert_eq!(curved, 0);
+}
+
+#[test]
+fn gradient_fill_and_uniform_stroke_encode_valid_define_shape4_and_place_object3() {
+    let mut doc = make_doc();
+    let stops = vec![
+        anicraft_doc::GradientStop { offset: 0.0, color: Rgba::hex(0xff0000) },
+        anicraft_doc::GradientStop { offset: 1.0, color: Rgba::hex(0x0000ff) },
+    ];
+    let fill = Paint::Radial {
+        center: Vec2::new(50.0, 50.0),
+        radius: 50.0,
+        stops,
+        spread: anicraft_doc::Spread::Pad,
+        linear_rgb: false,
+        focal: 0.5,
+        matrix: GeomAffine::IDENTITY,
+    };
+    let stroke = Stroke::new(Rgba::hex(0x112233), 3.0).with_style(StrokeStyle {
+        cap: Cap::Square,
+        join: Join::Miter,
+        miter_limit: 4.0,
+        dash: None,
+    });
+    add_shape(&mut doc, GeomPath::rect(10.0, 20.0, 100.0, 80.0), Some(fill), Some(stroke));
+
+    let data = export_doc(&doc, false);
+    let swf = parse(&data).expect("parse");
+    let shape = swf.tags.iter().find(|(c, _)| *c == DEFINE_SHAPE4).expect("DefineShape4");
+    let (straight, curved, _) = shape_edges(&shape.1[2..]).expect("gradient + stroke DefineShape4 parses");
+    assert_eq!(straight, 4);
+    assert_eq!(curved, 0);
+
+    let place = swf.tags.iter().find(|(c, _)| *c == PLACE_OBJECT3).expect("PlaceObject3");
+    // PlaceObject3 byte 0: HasMatrix (0x04) | HasCharacter (0x02) = 0x06; byte 1: 0x00.
+    assert_eq!(place.1[0], 0x06, "PlaceObject3 flags1 must have HasMatrix | HasCharacter");
+    assert_eq!(place.1[1], 0x00, "PlaceObject3 flags2 must be 0 when no blend/filters");
 }
 
 #[test]

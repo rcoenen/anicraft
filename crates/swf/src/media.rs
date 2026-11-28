@@ -11,10 +11,11 @@ pub(crate) fn define_bits_lossless2(char_id: u16, bitmap: &Bitmap) -> Result<Vec
     let mut raw = Vec::with_capacity(px.rgba.len());
     for pixel in px.rgba.as_slice().as_chunks::<4>().0 {
         let a = f32::from(pixel[3]) / 255.0;
+        // SWF v19 DefineBitsLossless2 format 5: premultiplied ARGB (A, R, G, B).
+        raw.push(pixel[3]);
         raw.push((f32::from(pixel[0]) * a).round() as u8);
         raw.push((f32::from(pixel[1]) * a).round() as u8);
         raw.push((f32::from(pixel[2]) * a).round() as u8);
-        raw.push(pixel[3]);
     }
     let z = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
     let mut w = Writer::new();

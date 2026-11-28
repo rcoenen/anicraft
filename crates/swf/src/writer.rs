@@ -189,19 +189,22 @@ impl Writer {
 
     // ----- SWF records -----------------------------------------------------------------------
 
-    /// RECT: `Nbits` (UB5) then four signed values.
+    /// RECT: `Nbits` (UB5) then four signed values, byte-aligned per SWF v19 §1.
     pub fn rect(&mut self, xmin: i32, xmax: i32, ymin: i32, ymax: i32) {
+        self.align();
         let nbits = signed_bits_of(&[xmin, xmax, ymin, ymax]);
         self.bits(nbits, 5);
         for v in [xmin, xmax, ymin, ymax] {
             self.sbits(v, nbits);
         }
+        self.align();
     }
 
     /// MATRIX from an [`Affine`] `[a b c d e f]` in SWF space: the linear part dimensionless
     /// (16.16), the translation already in twips. Use [`twips_matrix`] to bring a pixel-space
-    /// transform into this space.
+    /// transform into this space. Byte-aligned per SWF v19 §1.
     pub fn matrix(&mut self, m: &Affine) {
+        self.align();
         let [a, b, c, d, e, f] = m.m;
         // SWF ScaleX=a, ScaleY=d, RotateSkew0=c, RotateSkew1=b; translate is in twips.
         let (sx, sy) = (fixed(a), fixed(d));
@@ -227,11 +230,14 @@ impl Writer {
         self.bits(nb, 5);
         self.sbits(tx, nb);
         self.sbits(ty, nb);
+        self.align();
     }
 
     /// CXFORMWITHALPHA from straight-alpha multiply and add transforms (mul in `0..`, add as a
     /// fraction of 255). SWF stores multiply as 8.8 fixed point and add as a signed 8-bit count.
+    /// Byte-aligned per SWF v19 §1.
     pub fn cxform_with_alpha(&mut self, mul: [f32; 4], add: [f32; 4]) {
+        self.align();
         let m: [i32; 4] = mul.map(|v| round_i32(v * 256.0));
         let a: [i32; 4] = add.map(|v| round_i32(v * 255.0));
         let has_mult = m != [256; 4];
@@ -257,6 +263,7 @@ impl Writer {
                 self.sbits(v, nbits);
             }
         }
+        self.align();
     }
 
     pub fn into_bytes(mut self) -> Vec<u8> {

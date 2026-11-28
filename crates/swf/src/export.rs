@@ -85,7 +85,7 @@ pub struct SwfExport {
 /// Exports `doc` to a SWF binary.
 pub fn export(doc: &Document, opts: &ExportOptions) -> Result<SwfExport, String> {
     let version = opts.version.max(10);
-    let mut dict = Dict::default();
+    let mut dict = Dict::new();
     let mut defs = Writer::new();
     let mut root = Writer::new();
     let mut report = ExportReport::default();
@@ -141,7 +141,6 @@ fn set_background(c: Rgba) -> Vec<u8> {
 
 // ----- character dictionary -------------------------------------------------------------------
 
-#[derive(Default)]
 struct Dict {
     next: u16,
     shapes: HashMap<String, u16>,
@@ -154,6 +153,19 @@ struct Dict {
 }
 
 impl Dict {
+    fn new() -> Self {
+        // SWF character IDs are 1-based; 0 is reserved for the main timeline.
+        Dict {
+            next: 1,
+            shapes: HashMap::new(),
+            sprites: HashMap::new(),
+            buttons: HashMap::new(),
+            bitmaps: HashMap::new(),
+            sounds: HashMap::new(),
+            prepared_sounds: HashMap::new(),
+        }
+    }
+
     fn alloc(&mut self) -> u16 {
         let id = self.next;
         self.next = self.next.wrapping_add(1);
@@ -423,16 +435,17 @@ fn place_object3(p: &Placement, is_move: bool) -> Vec<u8> {
     let has_filters = !p.filters.is_empty();
     let blend = p.blend.filter(|&b| b != 0);
     let has_blend = blend.is_some();
-    let flags: u32 = (u32::from(has_clip) << 14)
-        | (u32::from(has_name) << 13)
-        | (u32::from(has_ratio) << 12)
-        | (u32::from(has_color) << 11)
-        | (u32::from(has_matrix) << 10)
-        | (u32::from(has_character) << 9)
-        | (u32::from(is_move) << 8)
-        | (u32::from(has_blend) << 1)
-        | u32::from(has_filters);
-    w.u16(flags as u16);
+    // SWF v19 PlaceObject3: two separate flag bytes.
+    let flags1: u8 = (u8::from(has_clip) << 6)
+        | (u8::from(has_name) << 5)
+        | (u8::from(has_ratio) << 4)
+        | (u8::from(has_color) << 3)
+        | (u8::from(has_matrix) << 2)
+        | (u8::from(has_character) << 1)
+        | u8::from(is_move);
+    let flags2: u8 = (u8::from(has_blend) << 1) | u8::from(has_filters);
+    w.u8(flags1);
+    w.u8(flags2);
     w.u16(p.depth);
     if has_character {
         w.u16(p.character);
@@ -949,20 +962,22 @@ fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect
     let mut ew = Writer::new();
     let mut ps = (0i32, 0i32);
     let mut pe = (0i32, 0i32);
+    let mut start_s = (0i32, 0i32);
+    let mut start_e = (0i32, 0i32);
     let mut first = true;
     for (a, b) in start.cmds.iter().zip(&end.cmds) {
         match (a, b) {
             (PathCmd::MoveTo(p), PathCmd::MoveTo(q)) => {
                 let (sx, sy) = (twips(p.x), twips(p.y));
                 let (ex, ey) = (twips(q.x), twips(q.y));
-                let (sdx, sdy) = (sx - ps.0, sy - ps.1);
-                let (edx, edy) = (ex - pe.0, ey - pe.1);
-                let nb = signed_bits_of(&[sdx, sdy, edx, edy]).max(1);
-                morph_move(&mut sw, sdx, sdy, nb, first);
-                morph_move(&mut ew, edx, edy, nb, false);
+                let nb = signed_bits_of(&[sx, sy, ex, ey]).max(1);
+                morph_move(&mut sw, sx, sy, nb, first);
+                morph_move(&mut ew, ex, ey, nb, false);
                 first = false;
                 ps = (sx, sy);
                 pe = (ex, ey);
+                start_s = ps;
+                start_e = pe;
             }
             (PathCmd::LineTo(p), PathCmd::LineTo(q)) => {
                 let (sx, sy) = (twips(p.x), twips(p.y));
@@ -978,7 +993,7 @@ fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect
                 let (sax, say) = (twips(p.x), twips(p.y));
                 let (ecx, ecy) = (twips(d.x), twips(d.y));
                 let (eax, eay) = (twips(q.x), twips(q.y));
-                morph_curve(&mut sw, &mut ew, scx - ps.0, scy - ps.1, sax - ps.0, say - ps.1, ecx - pe.0, ecy - pe.1, eax - pe.0, eay - pe.1);
+                morph_curve(&mut sw, &mut ew, scx - ps.0, scy - ps.1, sax - scx, say - scy, ecx - pe.0, ecy - pe.1, eax - ecx, eay - ecy);
                 ps = (sax, say);
                 pe = (eax, eay);
             }
@@ -993,12 +1008,18 @@ fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect
                     let (ax, ay) = (sq.end.x.round() as i32, sq.end.y.round() as i32);
                     let (eqx, eqy) = (eq.control.x.round() as i32, eq.control.y.round() as i32);
                     let (eax, eay) = (eq.end.x.round() as i32, eq.end.y.round() as i32);
-                    morph_curve(&mut sw, &mut ew, qx - ps.0, qy - ps.1, ax - ps.0, ay - ps.1, eqx - pe.0, eqy - pe.1, eax - pe.0, eay - pe.1);
+                    morph_curve(&mut sw, &mut ew, qx - ps.0, qy - ps.1, ax - qx, ay - qy, eqx - pe.0, eqy - pe.1, eax - eqx, eay - eqy);
                     ps = (ax, ay);
                     pe = (eax, eay);
                 }
             }
-            (PathCmd::Close, PathCmd::Close) => {}
+            (PathCmd::Close, PathCmd::Close) => {
+                if ps != start_s || pe != start_e {
+                    morph_straight(&mut sw, &mut ew, start_s.0 - ps.0, start_s.1 - ps.1, start_e.0 - pe.0, start_e.1 - pe.1);
+                    ps = start_s;
+                    pe = start_e;
+                }
+            }
             _ => return None,
         }
     }

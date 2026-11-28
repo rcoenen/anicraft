@@ -95,6 +95,8 @@ impl FillStyle {
         match self {
             FillStyle::Solid(c) => w.rgba(*c),
             FillStyle::Gradient { spread, linear_rgb, stops, matrix, focal, .. } => {
+                // SWF v19 FILLSTYLE: GradientMatrix precedes GRADIENT / FOCALGRADIENT.
+                w.matrix(matrix);
                 w.bits(u32::from(*spread), 2);
                 w.bits(u32::from(*linear_rgb), 2);
                 let stops: Vec<&(f32, Rgba)> = stops.iter().take(15).collect();
@@ -103,9 +105,8 @@ impl FillStyle {
                     w.u8((offset.clamp(0.0, 1.0) * 255.0).round() as u8);
                     w.rgba(*color);
                 }
-                w.matrix(matrix);
                 if let Some(focal) = focal {
-                    w.fixed16(*focal);
+                    w.fixed8(*focal);
                 }
             }
             FillStyle::Bitmap { bitmap, matrix, .. } => {
@@ -153,14 +154,15 @@ impl LineStyle {
 
     fn write(&self, w: &mut Writer) {
         w.u16(self.width);
-        w.bits(u32::from(self.cap), 2);
-        w.bits(u32::from(self.join), 2);
+        w.bits(u32::from(self.cap), 2); // StartCapStyle
+        w.bits(u32::from(self.join), 2); // JoinStyle
         w.bit(false); // HasFillFlag
         w.bit(false); // NoHScaleFlag
         w.bit(false); // NoVScaleFlag
         w.bit(false); // PixelHintingFlag
-        w.bits(0, 5); // reserved
-        w.bit(self.no_close);
+        w.bits(0, 5); // Reserved
+        w.bit(self.no_close); // NoClose
+        w.bits(u32::from(self.cap), 2); // EndCapStyle
         if self.join == 2 {
             w.u16(self.miter);
         }
@@ -239,10 +241,10 @@ pub(crate) fn encode_shape4(input: &ShapeInput<'_>, bitmap_char: &mut dyn FnMut(
     let r = bounds;
     w.rect(twips(r.min.x), twips(r.max.x), twips(r.min.y), twips(r.max.y));
     w.rect(twips(r.min.x), twips(r.max.x), twips(r.min.y), twips(r.max.y));
-    w.bits(0, 6); // reserved
-    w.bit(matches!(input.fill_rule, FillRule::EvenOdd)); // UsesFillWindingRule
+    w.bits(0, 5); // Reserved (UB5)
+    w.bit(matches!(input.fill_rule, FillRule::NonZero)); // UsesFillWindingRule (1 = non-zero)
     w.bit(false); // UsesNonScalingStrokes
-    w.bit(false); // UsesScalingStrokes
+    w.bit(!line_styles.is_empty()); // UsesScalingStrokes
 
     write_count(&mut w, fill_styles.len());
     for style in &fill_styles {
@@ -311,13 +313,8 @@ fn write_records(w: &mut Writer, input: &ShapeInput<'_>, layer_fill: &[u32], lay
     // Current style slots (1-based values, 0 = none): fill0, fill1, line.
     let mut state = (0u32, 0u32, 0u32);
     for (i, layer) in input.layers.iter().enumerate() {
-        // A shape has at most two fill styles: index 1 → fill0 slot, index 2 → fill1 slot.
-        let want = layer_fill[i];
-        let (tf0, tf1) = match want {
-            1 => (1, 0),
-            2 => (0, 2),
-            _ => (0, 0),
-        };
+        let tf0 = layer_fill[i];
+        let tf1 = 0;
         let tl = layer_line[i];
         emit_path(w, layer.path, &mut pen, (tf0, tf1), tl, &mut state, fill_bits, line_bits);
     }
@@ -329,6 +326,7 @@ fn emit_path(w: &mut Writer, path: &Path, pen: &mut (i32, i32), target_fill: (u3
     let (tf0, tf1) = target_fill;
     // Emit one style change at the path's first MoveTo; later MoveTos carry the same style.
     let mut first = true;
+    let mut subpath_start = *pen;
     for cmd in &path.cmds {
         match *cmd {
             PathCmd::MoveTo(p) => {
@@ -350,12 +348,14 @@ fn emit_path(w: &mut Writer, path: &Path, pen: &mut (i32, i32), target_fill: (u3
                         cl = Some(target_line);
                         cur.2 = target_line;
                     }
-                    style_change(w, Some((px - pen.0, py - pen.1)), c0, c1, cl, fill_bits, line_bits);
+                    // SWF STYLECHANGERECORD MoveDeltaX/Y are absolute coordinates from shape origin.
+                    style_change(w, Some((px, py)), c0, c1, cl, fill_bits, line_bits);
                     first = false;
                 } else {
-                    style_change(w, Some((px - pen.0, py - pen.1)), None, None, None, fill_bits, line_bits);
+                    style_change(w, Some((px, py)), None, None, None, fill_bits, line_bits);
                 }
                 *pen = (px, py);
+                subpath_start = (px, py);
             }
             PathCmd::LineTo(p) => {
                 let (px, py) = (twips(p.x), twips(p.y));
@@ -365,7 +365,8 @@ fn emit_path(w: &mut Writer, path: &Path, pen: &mut (i32, i32), target_fill: (u3
             PathCmd::QuadTo(c, p) => {
                 let (cx, cy) = (twips(c.x), twips(c.y));
                 let (px, py) = (twips(p.x), twips(p.y));
-                curved_edge(w, cx - pen.0, cy - pen.1, px - pen.0, py - pen.1);
+                // SWF CURVEDEDGERECORD: control is delta from pen; anchor is delta from control.
+                curved_edge(w, cx - pen.0, cy - pen.1, px - cx, py - cy);
                 *pen = (px, py);
             }
             PathCmd::CubicTo(c1, c2, p) => {
@@ -384,11 +385,16 @@ fn emit_path(w: &mut Writer, path: &Path, pen: &mut (i32, i32), target_fill: (u3
                 for q in quads {
                     let (qx, qy) = (q.control.x.round() as i32, q.control.y.round() as i32);
                     let (ax, ay) = (q.end.x.round() as i32, q.end.y.round() as i32);
-                    curved_edge(w, qx - pen.0, qy - pen.1, ax - pen.0, ay - pen.1);
+                    curved_edge(w, qx - pen.0, qy - pen.1, ax - qx, ay - qy);
                     *pen = (ax, ay);
                 }
             }
-            PathCmd::Close => {}
+            PathCmd::Close => {
+                if *pen != subpath_start {
+                    straight_edge(w, subpath_start.0 - pen.0, subpath_start.1 - pen.1);
+                    *pen = subpath_start;
+                }
+            }
         }
     }
 }

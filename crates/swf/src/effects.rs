@@ -53,7 +53,7 @@ fn write_filter(w: &mut Writer, f: &Filter) {
             w.fixed8(*strength);
             w.bit(*inner);
             w.bit(*knockout);
-            w.bit(*hide_object);
+            w.bit(!*hide_object); // CompositeSource
             w.bits(u32::from(*quality), 5);
         }
         Filter::Glow { color, blur_x, blur_y, strength, quality, inner, knockout } => {
@@ -64,7 +64,7 @@ fn write_filter(w: &mut Writer, f: &Filter) {
             w.fixed8(*strength);
             w.bit(*inner);
             w.bit(*knockout);
-            w.bit(false);
+            w.bit(true); // CompositeSource
             w.bits(u32::from(*quality), 5);
         }
         Filter::Bevel { shadow_color, highlight_color, blur_x, blur_y, strength, quality, angle, distance, side, knockout } => {
@@ -78,7 +78,7 @@ fn write_filter(w: &mut Writer, f: &Filter) {
             w.fixed8(*strength);
             w.bit(*side != FilterSide::Outer); // InnerShadow
             w.bit(*knockout);
-            w.bit(false); // CompositeSource
+            w.bit(true); // CompositeSource
             w.bit(*side == FilterSide::Full); // OnTop
             w.bits(u32::from(*quality), 4);
         }
@@ -115,7 +115,7 @@ fn write_gradient_filter(w: &mut Writer, id: u8, blur_x: &f32, blur_y: &f32, str
     w.fixed8(*strength);
     w.bit(*side != FilterSide::Outer);
     w.bit(*knockout);
-    w.bit(false);
+    w.bit(true); // CompositeSource
     w.bit(*side == FilterSide::Full);
     w.bits(u32::from(*quality), 4);
 }

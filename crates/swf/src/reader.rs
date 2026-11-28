@@ -117,14 +117,17 @@ impl<'a> BitReader<'a> {
     }
 
     fn rect(&mut self) -> Result<(), String> {
+        self.align();
         let n = self.bits(5)?;
         for _ in 0..4 {
             self.sbits(n)?;
         }
+        self.align();
         Ok(())
     }
 
     fn matrix(&mut self) -> Result<(), String> {
+        self.align();
         if self.bits(1)? == 1 {
             let n = self.bits(5)?;
             self.sbits(n)?;
@@ -138,6 +141,7 @@ impl<'a> BitReader<'a> {
         let n = self.bits(5)?;
         self.sbits(n)?;
         self.sbits(n)?;
+        self.align();
         Ok(())
     }
 
@@ -158,7 +162,7 @@ pub(crate) fn shape_edges(body: &[u8]) -> Result<(usize, usize, usize), String> 
     let mut r = BitReader::new(body);
     r.rect()?; // ShapeBounds
     r.rect()?; // EdgeBounds
-    r.bits(6)?; // reserved
+    r.bits(5)?; // reserved
     r.bits(3)?; // winding + stroke flags
     let fill_count = read_count(&mut r)?;
     for _ in 0..fill_count {
@@ -242,15 +246,15 @@ fn skip_fill_style(r: &mut BitReader<'_>) -> Result<(), String> {
             r.u32()?;
         }
         0x10 | 0x12 | 0x13 => {
+            r.matrix()?;
             let header = r.u8()?;
             let n = usize::from(header & 0x0f);
             for _ in 0..n {
                 r.u8()?;
                 r.u32()?;
             }
-            r.matrix()?;
             if ty == 0x13 {
-                r.u32()?;
+                r.u16()?; // FocalPoint (FIXED8)
             }
         }
         0x40..=0x43 => {
@@ -270,10 +274,11 @@ fn skip_line_style(r: &mut BitReader<'_>) -> Result<(), String> {
     r.bits(3)?; // scale flags + pixel hinting
     r.bits(5)?; // reserved
     r.bits(1)?; // no close
+    let end_cap = r.bits(2)?; // end cap style
     if join == 2 {
         r.u16()?; // miter
     }
     r.u32()?; // color (or fill type + payload; we always write a color)
-    let _ = cap;
+    let _ = (cap, end_cap);
     Ok(())
 }
