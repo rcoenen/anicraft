@@ -38,7 +38,7 @@ fn set_frames(doc: &mut Document, n: u32) {
 }
 
 fn export_doc(doc: &Document, compress: bool) -> Vec<u8> {
-    export(doc, &ExportOptions { compress, version: 10, use_network: false }).expect("export").swf
+    export(doc, &ExportOptions { compress, version: 10, use_network: false, ..ExportOptions::default() }).expect("export").swf
 }
 
 #[test]
@@ -213,4 +213,52 @@ fn as3_frame_script_emits_verified_do_abc_and_symbol_class() {
     let abc = &do_abc[4 + nul + 1..];
     let issues = anicraft_avm2::verify::verify(abc);
     assert!(issues.is_empty(), "AVM2 verifier issues: {issues:?}");
+}
+
+#[test]
+fn as2_frame_and_instance_scripts_auto_select_avm1_swf8() {
+    let mut doc = make_doc();
+    set_frames(&mut doc, 3);
+    // Add an AS2 frame script on frame 1.
+    let tl = doc.timeline_mut(0);
+    let layer = Arc::make_mut(&mut tl.layers[0]);
+    let kf = Arc::make_mut(&mut layer.keyframes[0]);
+    kf.script = Some(anicraft_actions::FrameScript::Source(Arc::new(anicraft_actions::SourceScript::new(
+        anicraft_actions::Language::ActionScript1or2,
+        "stop(); trace(\"avm1\");",
+    ))));
+
+    // Add a Button symbol and place an instance with an `on (release)` script.
+    let btn_id = SymbolId(doc.alloc_id());
+    let mut btn_layer = Layer::new(LayerId(doc.alloc_id()), "Up");
+    let shape = Shape { path: Arc::new(GeomPath::rect(0.0, 0.0, 40.0, 20.0)), fill: Some(Paint::Solid(Rgba::hex(0x0088ff))), stroke: None, fill_rule: FillRule::NonZero, merge: false, warp: None };
+    btn_layer.keyframes[0] = Arc::new(Keyframe { start: 0, duration: 1, elements: vec![Arc::new(Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) })], tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Default::default() });
+    doc.library.push(Arc::new(Symbol { id: btn_id, name: "PlayBtn".into(), kind: SymbolKind::Button, linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline { layers: vec![Arc::new(btn_layer)] } }));
+
+    let el_id = ElementId(doc.alloc_id());
+    doc.set_instance_script(el_id, "on (release) { play(); }".into());
+    let tl = doc.timeline_mut(0);
+    let layer = Arc::make_mut(&mut tl.layers[0]);
+    let kf = Arc::make_mut(&mut layer.keyframes[0]);
+    kf.elements.push(Arc::new(Element {
+        id: el_id,
+        name: "play_btn".into(),
+        transform: GeomAffine::translate(50.0, 50.0),
+        color: ColorEffect::None,
+        kind: ElementKind::Symbol { symbol: btn_id, loop_mode: LoopMode::Loop, first_frame: 0, blend: BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None },
+    }));
+
+    let out = export(&doc, &ExportOptions { compress: false, ..ExportOptions::default() }).expect("export");
+    assert_eq!(out.report.scripts_compiled, 2);
+    assert_eq!(out.report.scripts_unsupported, 0);
+
+    let swf = parse(&out.swf).expect("parse");
+    assert_eq!(swf.version, 8, "AVM1 auto-target uses SWF v8");
+    let fa = swf.tags.iter().find(|(c, _)| *c == FILE_ATTRIBUTES).expect("FileAttributes");
+    assert_eq!(fa.1[0] & 0x08, 0, "FileAttributes.ActionScript3 must be 0 for AVM1");
+    let do_action = swf.tags.iter().find(|(c, _)| *c == 12).map(|(_, b)| b.as_slice()).expect("DoAction tag 12");
+    assert_eq!(anicraft_avm1::verify(do_action), Vec::<String>::new());
+    let btn = swf.tags.iter().find(|(c, _)| *c == 34).map(|(_, b)| b.as_slice()).expect("DefineButton2 tag 34");
+    let action_offset = u16::from_le_bytes([btn[3], btn[4]]);
+    assert!(action_offset > 0, "DefineButton2 must have non-zero ActionOffset for on(release)");
 }

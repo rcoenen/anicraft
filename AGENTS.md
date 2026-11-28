@@ -75,6 +75,7 @@ crates/audio    L0  WAV, Ogg Vorbis and MP3 decoding, mixing, resampling, peaks 
 crates/actions  L0  Timeline action IR, button events, frame scripts (ADR 0024)
 crates/guide    L0  docs/guide as a bundled HTML book, with link checks (ADR 0069)
 crates/flamedia L0  Animate's bitmap and sound payloads, shared by xfl and fla
+crates/avm1     L1  Clean-room AVM1 (AS1/AS2) compiler, bytecode writer, and verifier
 crates/avm2     L1  Clean-room AVM2 ABC (DoABC) writer, AS3 script IR lowering, SymbolClass (ADR 0135)
 crates/doc      L1  Document model, easing, timeline evaluation, player, sample scene
 crates/text     L1  System fonts, shaping, line layout into outlines (ADR 0012)

@@ -486,16 +486,36 @@ fn options(app: &mut App, ui: &mut egui::Ui, f: PublishFormat) {
             check(app, ui, f, "fit", p.html.fit, tr!("Scale to the browser window"), tr!("Off: the movie shows at its stage size"));
         }
         PublishFormat::Swf => {
+            use anicraft_engine::doc::publish::SwfScriptTarget;
+            let target_label = |t: SwfScriptTarget| match t {
+                SwfScriptTarget::Auto => tr!("Auto (AS2 / AS3)"),
+                SwfScriptTarget::ActionScript3 => tr!("ActionScript 3.0 (AVM2)"),
+                SwfScriptTarget::ActionScript2 => tr!("ActionScript 2.0 (AVM1)"),
+            };
+            let target_key = |t: SwfScriptTarget| match t {
+                SwfScriptTarget::Auto => "auto",
+                SwfScriptTarget::ActionScript3 => "action_script3",
+                SwfScriptTarget::ActionScript2 => "action_script2",
+            };
+            form_row(ui, FORM_LABEL_DIALOG, tr!("Script target"), |ui| {
+                egui::ComboBox::from_id_salt("swf_script_target").selected_text(target_label(p.swf.script_target)).show_ui(ui, |ui| {
+                    for t in [SwfScriptTarget::Auto, SwfScriptTarget::ActionScript3, SwfScriptTarget::ActionScript2] {
+                        if ui.selectable_label(p.swf.script_target == t, target_label(t)).clicked() {
+                            set(app, f, "script_target", json!(target_key(t)), false);
+                        }
+                    }
+                });
+            });
             check(app, ui, f, "compress", p.swf.compress, tr!("Compress movie"), tr!("Zlib-compressed CWS; off writes uncompressed FWS"));
-            let mut ver = p.swf.version.clamp(10, 255);
+            let mut ver = p.swf.version.clamp(8, 255);
             form_row(ui, FORM_LABEL_DIALOG, tr!("SWF version"), |ui| {
-                if ui.add(egui::DragValue::new(&mut ver).range(10..=50).speed(0.1)).named(tr!("SWF version")).changed() {
+                if ui.add(egui::DragValue::new(&mut ver).range(8..=50).speed(0.1)).named(tr!("SWF version")).changed() {
                     set(app, f, "version", json!(ver), true);
                 }
             });
             check(app, ui, f, "use_network", p.swf.use_network, tr!("Allow network access"), tr!("Off: local playback sandbox"));
             check(app, ui, f, "external_as3", p.swf.external_as3, tr!("Use external AS3 compiler"), tr!("Compiles full ActionScript 3.0 with your mxmlc (ANICRAFT_AS3C)"));
-            form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("Off: compiles AniCraft's built-in ActionScript 3.0 subset directly to AVM2 bytecode.")));
+            form_note(ui, FORM_LABEL_DIALOG, text(Type::Caption, tr!("Auto selects AVM1 (SWF 8) for AS1/AS2 documents and AVM2 (SWF 10+) for AS3 documents.")));
         }
         PublishFormat::Gif => {
             range_row(app, ui, f, p.gif.range);

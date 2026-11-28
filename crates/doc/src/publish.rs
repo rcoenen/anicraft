@@ -263,17 +263,32 @@ format_settings!(
     }
 );
 
+/// Which ActionScript VM a published SWF targets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwfScriptTarget {
+    /// Pick AVM1 (SWF 8 / AS2) if the document uses AS1/AS2 scripts, else AVM2 (SWF 10+ / AS3).
+    #[default]
+    Auto,
+    /// ActionScript 3.0 (AVM2, SWF v10+).
+    ActionScript3,
+    /// ActionScript 1.0 & 2.0 (AVM1, SWF v8).
+    ActionScript2,
+}
+
 format_settings!(
-    /// The movie as a SWF v10+ file (`file.export_swf`, ADR 0135).
+    /// The movie as a SWF file (`file.export_swf`, ADR 0135).
     SwfSettings, PublishFormat::Swf, false, {
         /// Zlib-compressed CWS (true) or uncompressed FWS (false).
         compress: bool = true,
-        /// Target SWF version (10 or higher).
+        /// Target SWF version (8+ for AVM1, 10+ for AVM2).
         version: u32 = 10,
         /// Allow network access in FileAttributes (false: local playback).
         use_network: bool = false,
         /// Compile full AS3 via an external compiler (`ANICRAFT_AS3C` / `mxmlc`).
         external_as3: bool = false,
+        /// Script VM target (`auto`, `action_script3`, `action_script2`).
+        script_target: SwfScriptTarget = SwfScriptTarget::Auto,
     }
 );
 

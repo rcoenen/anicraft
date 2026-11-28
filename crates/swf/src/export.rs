@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anicraft_doc::{
     BitmapId, BlendMode, ColorTransform, Document, Element, ElementId, ElementKind, Filter, LayerId, LayerKind, Paint,
     Rgba, Shape, Sound, SoundId, SoundSync, Stroke, Symbol, SymbolId, SymbolKind, TextBlock, Timeline, TweenKind,
-    evaluate_layer_elements, expand_groups,
+    evaluate_layer_elements, expand_groups, publish::SwfScriptTarget,
 };
 use anicraft_geom::{Affine, FillRule, Path, PathCmd, Rect, Vec2};
 
@@ -24,6 +24,7 @@ use crate::writer::{px_to_twips, signed_bits_of, tag, twips_matrix, Writer};
 const TAG_END: u16 = 0;
 const TAG_SHOW_FRAME: u16 = 1;
 const TAG_SET_BACKGROUND_COLOR: u16 = 9;
+const TAG_DO_ACTION: u16 = 12;
 const TAG_DEFINE_SOUND: u16 = 14;
 const TAG_START_SOUND: u16 = 15;
 const TAG_SOUND_STREAM_BLOCK: u16 = 19;
@@ -34,6 +35,7 @@ const TAG_DEFINE_EDIT_TEXT: u16 = 37;
 const TAG_DEFINE_SPRITE: u16 = 39;
 const TAG_FRAME_LABEL: u16 = 43;
 const TAG_SOUND_STREAM_HEAD2: u16 = 45;
+const TAG_EXPORT_ASSETS: u16 = 56;
 const TAG_FILE_ATTRIBUTES: u16 = 69;
 const TAG_PLACE_OBJECT3: u16 = 70;
 const TAG_DEFINE_SCALING_GRID: u16 = 78;
@@ -49,15 +51,17 @@ fn twips(v: f32) -> i32 {
 pub struct ExportOptions {
     /// zlib `CWS` (true) or uncompressed `FWS` (false).
     pub compress: bool,
-    /// SWF version (at least 10).
+    /// SWF version (8 for AVM1, at least 10 for AVM2).
     pub version: u8,
     /// `FileAttributes` UseNetwork flag (default false: local playback).
     pub use_network: bool,
+    /// Script VM target (`Auto` picks AVM1 if the document has AS1/AS2 scripts, else AVM2).
+    pub script_target: SwfScriptTarget,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { compress: true, version: 10, use_network: false }
+        ExportOptions { compress: true, version: 10, use_network: false, script_target: SwfScriptTarget::Auto }
     }
 }
 
@@ -84,7 +88,8 @@ pub struct SwfExport {
 
 /// Exports `doc` to a SWF binary.
 pub fn export(doc: &Document, opts: &ExportOptions) -> Result<SwfExport, String> {
-    let version = opts.version.max(10);
+    let is_avm1 = resolve_avm1(doc, opts.script_target);
+    let version = if is_avm1 { 8 } else { opts.version.max(10) };
     let mut dict = Dict::new();
     let mut defs = Writer::new();
     let mut root = Writer::new();
@@ -93,13 +98,13 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<SwfExport, String>
     let frames = doc.frame_count();
     report.frames = frames;
 
-    emit_movie(doc, &mut dict, &mut defs, &mut root, &mut report)?;
+    emit_movie(doc, is_avm1, &mut dict, &mut defs, &mut root, &mut report)?;
 
     let mut body = Writer::new();
     body.rect(0, twips(doc.stage.width as f32), 0, twips(doc.stage.height as f32));
     body.u16((doc.stage.fps.clamp(1.0, 240.0) * 256.0).round() as u16);
     body.u16(frames.min(u16::MAX as u32) as u16);
-    body.bytes(&file_attributes(opts.use_network));
+    body.bytes(&file_attributes(opts.use_network, !is_avm1));
     body.bytes(&set_background(doc.stage.background));
     body.bytes(defs.as_bytes());
     body.bytes(root.as_bytes());
@@ -111,6 +116,37 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<SwfExport, String>
     let symbol_classes = collect_symbol_classes(doc, &dict);
 
     Ok(SwfExport { swf, report, symbol_classes })
+}
+
+fn resolve_avm1(doc: &Document, target: SwfScriptTarget) -> bool {
+    match target {
+        SwfScriptTarget::ActionScript2 => true,
+        SwfScriptTarget::ActionScript3 => false,
+        SwfScriptTarget::Auto => {
+            let mut has_as12 = !doc.instance_scripts.is_empty();
+            let mut has_as3 = false;
+            let scan_tl = |tl: &Timeline, as12: &mut bool, as3: &mut bool| {
+                for l in &tl.layers {
+                    for k in &l.keyframes {
+                        if let Some(anicraft_actions::FrameScript::Source(src)) = &k.script {
+                            match src.language {
+                                anicraft_actions::Language::ActionScript1or2 => *as12 = true,
+                                anicraft_actions::Language::ActionScript3 => *as3 = true,
+                                anicraft_actions::Language::Other => {}
+                            }
+                        }
+                    }
+                }
+            };
+            for s in &doc.scenes {
+                scan_tl(&s.timeline, &mut has_as12, &mut has_as3);
+            }
+            for sym in &doc.library {
+                scan_tl(&sym.timeline, &mut has_as12, &mut has_as3);
+            }
+            has_as12 && !has_as3
+        }
+    }
 }
 
 fn assemble(version: u8, body: &[u8], compress: bool) -> Vec<u8> {
@@ -125,10 +161,10 @@ fn assemble(version: u8, body: &[u8], compress: bool) -> Vec<u8> {
     out
 }
 
-fn file_attributes(network: bool) -> Vec<u8> {
+fn file_attributes(network: bool, is_as3: bool) -> Vec<u8> {
     let mut w = Writer::new();
     // SWF v19 FileAttributes: bit 3 = ActionScript3 (0x08), bit 0 = UseNetwork (0x01) in byte 0.
-    let flags: u32 = 0x08 | u32::from(network);
+    let flags: u32 = (if is_as3 { 0x08 } else { 0x00 }) | u32::from(network);
     w.u32(flags);
     tag(TAG_FILE_ATTRIBUTES, &w.into_bytes())
 }
@@ -146,6 +182,8 @@ struct Dict {
     shapes: HashMap<String, u16>,
     sprites: HashMap<SymbolId, u16>,
     buttons: HashMap<SymbolId, u16>,
+    /// Per-instance `DefineButton2` IDs for buttons carrying AVM1 `on(...)` scripts.
+    button_instances: HashMap<ElementId, u16>,
     bitmaps: HashMap<BitmapId, u16>,
     sounds: HashMap<SoundId, u16>,
     /// Prepared (resampled) sounds, cached by sound id.
@@ -160,6 +198,7 @@ impl Dict {
             shapes: HashMap::new(),
             sprites: HashMap::new(),
             buttons: HashMap::new(),
+            button_instances: HashMap::new(),
             bitmaps: HashMap::new(),
             sounds: HashMap::new(),
             prepared_sounds: HashMap::new(),
@@ -174,12 +213,42 @@ impl Dict {
 }
 
 /// The whole movie: every scene's timeline, one after the other, on the root timeline.
-fn emit_movie(doc: &Document, dict: &mut Dict, defs: &mut Writer, root: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+fn emit_movie(doc: &Document, is_avm1: bool, dict: &mut Dict, defs: &mut Writer, root: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
     for scene in &doc.scenes {
-        emit_timeline(doc, &scene.timeline, dict, defs, root, report)?;
+        emit_timeline(doc, &scene.timeline, is_avm1, dict, defs, root, report)?;
     }
-    emit_avm2(doc, dict, defs, report);
+    if is_avm1 {
+        emit_avm1_exports(doc, dict, defs, report);
+    } else {
+        emit_avm2(doc, dict, defs, report);
+    }
     Ok(())
+}
+
+/// Emit `ExportAssets` (tag 56) for linked library symbols so AVM1 `attachMovie` can instantiate them.
+fn emit_avm1_exports(doc: &Document, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) {
+    let mut exports: Vec<(u16, String)> = Vec::new();
+    for sym in &doc.library {
+        let Some(linkage) = &sym.linkage else { continue };
+        if linkage.class.is_empty() {
+            continue;
+        }
+        let char_id = match sym.kind {
+            SymbolKind::Button => emit_button(doc, sym, &[], dict, defs),
+            _ => emit_sprite(doc, sym, true, dict, defs, report),
+        };
+        exports.push((char_id, linkage.class.clone()));
+    }
+    if exports.is_empty() {
+        return;
+    }
+    let mut w = Writer::new();
+    w.u16(exports.len().min(u16::MAX as usize) as u16);
+    for (id, name) in exports.iter().take(u16::MAX as usize) {
+        w.u16(*id);
+        w.string(name);
+    }
+    defs.bytes(&tag(TAG_EXPORT_ASSETS, &w.into_bytes()));
 }
 
 fn collect_symbol_classes(doc: &Document, dict: &Dict) -> Vec<(u16, String)> {
@@ -422,10 +491,12 @@ struct Placement {
     clip: Option<u16>,
     name: String,
     ratio: Option<u16>,
+    clip_actions: Vec<anicraft_avm1::ClipHandler>,
 }
 
 fn place_object3(p: &Placement, is_move: bool) -> Vec<u8> {
     let mut w = Writer::new();
+    let has_clip_actions = !is_move && !p.clip_actions.is_empty();
     let has_clip = p.clip.is_some();
     let has_name = !p.name.is_empty();
     let has_ratio = p.ratio.is_some();
@@ -436,7 +507,8 @@ fn place_object3(p: &Placement, is_move: bool) -> Vec<u8> {
     let blend = p.blend.filter(|&b| b != 0);
     let has_blend = blend.is_some();
     // SWF v19 PlaceObject3: two separate flag bytes.
-    let flags1: u8 = (u8::from(has_clip) << 6)
+    let flags1: u8 = (u8::from(has_clip_actions) << 7)
+        | (u8::from(has_clip) << 6)
         | (u8::from(has_name) << 5)
         | (u8::from(has_ratio) << 4)
         | (u8::from(has_color) << 3)
@@ -471,6 +543,22 @@ fn place_object3(p: &Placement, is_move: bool) -> Vec<u8> {
     if has_blend {
         w.u8(blend.unwrap_or(0));
     }
+    if has_clip_actions {
+        // SWF 6+ CLIPACTIONS: Reserved (UI16=0), AllEventFlags (UI32), records, EndFlag (UI32=0).
+        w.u16(0);
+        let all_flags = p.clip_actions.iter().fold(0u32, |acc, h| acc | h.event_flags);
+        w.u32(all_flags);
+        for h in &p.clip_actions {
+            w.u32(h.event_flags);
+            let offset = h.actions.len() as u32 + u32::from(h.key_code.is_some());
+            w.u32(offset);
+            if let Some(k) = h.key_code {
+                w.u8(k);
+            }
+            w.bytes(&h.actions);
+        }
+        w.u32(0);
+    }
     tag(TAG_PLACE_OBJECT3, &w.into_bytes())
 }
 
@@ -487,7 +575,7 @@ struct MorphSpan {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_timeline(doc: &Document, tl: &Timeline, dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
     let n = tl.frame_count();
     let depths = assign_depths(tl);
     let morphs = detect_morph_spans(tl, dict, defs, report)?;
@@ -510,7 +598,6 @@ fn emit_timeline(doc: &Document, tl: &Timeline, dict: &mut Dict, defs: &mut Writ
             for name in names {
                 let mut w = Writer::new();
                 w.string(name);
-                w.u8(0); // NamedAnchorFlag
                 body.bytes(&tag(TAG_FRAME_LABEL, &w.into_bytes()));
             }
         }
@@ -537,6 +624,7 @@ fn emit_timeline(doc: &Document, tl: &Timeline, dict: &mut Dict, defs: &mut Writ
                     clip,
                     name: String::new(),
                     ratio: Some(ratio),
+                    clip_actions: Vec::new(),
                 });
                 continue;
             }
@@ -547,16 +635,37 @@ fn emit_timeline(doc: &Document, tl: &Timeline, dict: &mut Dict, defs: &mut Writ
                     if depth == 0 {
                         continue;
                     }
-                    let Some(character) = emit_element_def(doc, &el, dict, defs, report) else { continue };
+                    let Some(character) = emit_element_def(doc, &el, is_avm1, dict, defs, report) else { continue };
                     let mut color = el.color.transform();
                     if opacity < 1.0 - 1e-4 {
                         color.mul[3] *= opacity;
                         color.add[3] *= opacity;
                     }
-                    let (blend, filters, name) = match &el.kind {
-                        ElementKind::Symbol { blend, filters, .. } => (*blend, filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect(), el.name.clone()),
-                        ElementKind::Text(t) => (BlendMode::Normal, t.filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect(), el.name.clone()),
-                        _ => (BlendMode::Normal, Vec::new(), String::new()),
+                    let (blend, filters, name, clip_actions) = match &el.kind {
+                        ElementKind::Symbol { symbol, blend, filters, .. } => {
+                            let is_button = doc.symbol(*symbol).is_some_and(|s| s.kind == SymbolKind::Button);
+                            let clip_actions = if is_avm1 && !is_button {
+                                match doc.instance_script(el.id) {
+                                    Some(src) => match anicraft_avm1::compile_clip_handlers(src) {
+                                        Ok(h) => {
+                                            report.scripts_compiled += 1;
+                                            h
+                                        }
+                                        Err(e) => {
+                                            report.scripts_unsupported += 1;
+                                            report.notes.push(format!("instance script skipped: {e}"));
+                                            Vec::new()
+                                        }
+                                    },
+                                    None => Vec::new(),
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            (*blend, filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect(), el.name.clone(), clip_actions)
+                        }
+                        ElementKind::Text(t) => (BlendMode::Normal, t.filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect(), el.name.clone(), Vec::new()),
+                        _ => (BlendMode::Normal, Vec::new(), String::new(), Vec::new()),
                     };
                     let clip = depths.clip.get(&el.id).copied();
                     let p = Placement {
@@ -569,6 +678,7 @@ fn emit_timeline(doc: &Document, tl: &Timeline, dict: &mut Dict, defs: &mut Writ
                         clip,
                         name,
                         ratio: None,
+                        clip_actions,
                     };
                     cur.insert(el.id, p);
                 }
@@ -595,6 +705,31 @@ fn emit_timeline(doc: &Document, tl: &Timeline, dict: &mut Dict, defs: &mut Writ
         }
         prev = cur;
 
+        // Emit AVM1 `DoAction` (tag 12) for any frame scripts starting on this frame.
+        if is_avm1 {
+            for layer in &tl.layers {
+                for k in &layer.keyframes {
+                    if k.start != frame {
+                        continue;
+                    }
+                    let Some(anicraft_actions::FrameScript::Source(src)) = &k.script else { continue };
+                    if src.text.trim().is_empty() {
+                        continue;
+                    }
+                    match anicraft_avm1::compile_frame_script(&src.text) {
+                        Ok(bytes) => {
+                            body.bytes(&tag(TAG_DO_ACTION, &bytes));
+                            report.scripts_compiled += 1;
+                        }
+                        Err(e) => {
+                            report.scripts_unsupported += 1;
+                            report.notes.push(format!("frame {}: AVM1 script skipped ({e})", frame + 1));
+                        }
+                    }
+                }
+            }
+        }
+
         body.bytes(&tag(TAG_SHOW_FRAME, &[]));
     }
     Ok(())
@@ -609,14 +744,42 @@ fn layer_skipped(tl: &Timeline, idx: usize) -> bool {
 
 /// Emits the definition of `el` to `defs` and returns its character id, or `None` when it draws
 /// nothing (a camera).
-fn emit_element_def(doc: &Document, el: &Element, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
+fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
     match &el.kind {
         ElementKind::Shape(s) => Some(emit_shape(doc, s, dict, defs)),
         ElementKind::Symbol { symbol, .. } => {
             let sym = doc.symbol(*symbol)?;
             Some(match sym.kind {
-                SymbolKind::Button => emit_button(doc, sym, dict, defs),
-                _ => emit_sprite(doc, sym, dict, defs, report),
+                SymbolKind::Button => {
+                    if is_avm1 && let Some(&cached) = dict.button_instances.get(&el.id) {
+                        cached
+                    } else {
+                        let handlers = if is_avm1 {
+                            match doc.instance_script(el.id) {
+                                Some(src) => match anicraft_avm1::compile_button_handlers(src) {
+                                    Ok(h) => {
+                                        report.scripts_compiled += 1;
+                                        h
+                                    }
+                                    Err(e) => {
+                                        report.scripts_unsupported += 1;
+                                        report.notes.push(format!("button script skipped: {e}"));
+                                        Vec::new()
+                                    }
+                                },
+                                None => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let id = emit_button(doc, sym, &handlers, dict, defs);
+                        if !handlers.is_empty() {
+                            dict.button_instances.insert(el.id, id);
+                        }
+                        id
+                    }
+                }
+                _ => emit_sprite(doc, sym, is_avm1, dict, defs, report),
             })
         }
         ElementKind::Text(t) => Some(emit_text(t, dict, defs, report)),
@@ -750,7 +913,7 @@ fn emit_text(t: &TextBlock, dict: &mut Dict, defs: &mut Writer, report: &mut Exp
     id
 }
 
-fn emit_sprite(doc: &Document, sym: &Symbol, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> u16 {
+fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> u16 {
     if let Some(&id) = dict.sprites.get(&sym.id) {
         return id;
     }
@@ -758,7 +921,7 @@ fn emit_sprite(doc: &Document, sym: &Symbol, dict: &mut Dict, defs: &mut Writer,
     dict.sprites.insert(sym.id, id);
 
     let mut body = Writer::new();
-    emit_timeline(doc, &sym.timeline, dict, defs, &mut body, report).ok();
+    emit_timeline(doc, &sym.timeline, is_avm1, dict, defs, &mut body, report).ok();
 
     // A Graphic symbol with a scaling grid.
     if let Some(grid) = sym.scale_grid {
@@ -778,26 +941,48 @@ fn emit_sprite(doc: &Document, sym: &Symbol, dict: &mut Dict, defs: &mut Writer,
     id
 }
 
-fn emit_button(doc: &Document, sym: &Symbol, dict: &mut Dict, defs: &mut Writer) -> u16 {
-    if let Some(&id) = dict.buttons.get(&sym.id) {
+fn emit_button(doc: &Document, sym: &Symbol, handlers: &[anicraft_avm1::ButtonHandler], dict: &mut Dict, defs: &mut Writer) -> u16 {
+    if handlers.is_empty()
+        && let Some(&id) = dict.buttons.get(&sym.id)
+    {
         return id;
     }
     let id = dict.alloc();
-    dict.buttons.insert(sym.id, id);
+    if handlers.is_empty() {
+        dict.buttons.insert(sym.id, id);
+    }
+
+    // Build button records first so we know `ActionOffset` when `handlers` is non-empty.
+    let mut rec = Writer::new();
+    for (state, flag_bit) in [(0u32, 0u8), (1, 1), (2, 2), (3, 3)] {
+        if state >= sym.timeline.frame_count() {
+            continue;
+        }
+        emit_button_state(doc, &sym.timeline, state, flag_bit, dict, defs, &mut rec);
+    }
+    rec.u8(0); // end of button records
+    let rec_bytes = rec.into_bytes();
 
     // A button's timeline frames 0..4 are Up, Over, Down, Hit.
     let mut w = Writer::new();
     w.u16(id);
     w.bits(0, 7); // reserved flags
     w.bit(false); // TrackAsMenu
-    w.u16(0); // ActionOffset (no button actions)
-    for (state, flag_bit) in [(0u32, 0u8), (1, 1), (2, 2), (3, 3)] {
-        if state >= sym.timeline.frame_count() {
-            continue;
+    if handlers.is_empty() {
+        w.u16(0); // ActionOffset (no button actions)
+        w.bytes(&rec_bytes);
+    } else {
+        let action_offset = (2 + rec_bytes.len()).min(u16::MAX as usize) as u16;
+        w.u16(action_offset);
+        w.bytes(&rec_bytes);
+        for (i, h) in handlers.iter().enumerate() {
+            let is_last = i + 1 == handlers.len();
+            let cond_size = if is_last { 0u16 } else { (4 + h.actions.len()).min(u16::MAX as usize) as u16 };
+            w.u16(cond_size);
+            w.u16(h.cond_flags);
+            w.bytes(&h.actions);
         }
-        emit_button_state(doc, &sym.timeline, state, flag_bit, dict, defs, &mut w);
     }
-    w.u8(0); // end of button records
     defs.bytes(&tag(TAG_DEFINE_BUTTON2, &w.into_bytes()));
     id
 }
@@ -824,6 +1009,7 @@ fn emit_button_state(doc: &Document, tl: &Timeline, frame: u32, flag_bit: u8, di
                         clip: None,
                         name: String::new(),
                         ratio: None,
+                        clip_actions: Vec::new(),
                     });
                 }
             }

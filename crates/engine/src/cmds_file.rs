@@ -1032,10 +1032,16 @@ fn export_html(s: &mut Session, p: &Value) -> Result<Value> {
 /// Every downgraded or skipped feature is named in the result (AGENTS.md rule 15).
 fn export_swf(s: &mut Session, p: &Value) -> Result<Value> {
     let path = PathBuf::from(str_req(p, "path")?);
-    let version = opt_u32(p, "version")?.unwrap_or(10).clamp(10, 255) as u8;
+    let version = opt_u32(p, "version")?.unwrap_or(10).clamp(8, 255) as u8;
     let use_network = opt_bool(p, "use_network")?.unwrap_or(false);
     let external_as3 = opt_bool(p, "external_as3")?.unwrap_or(false);
     let as3_compiler = opt_str(p, "as3_compiler")?;
+    let script_target = match opt_str(p, "script_target")? {
+        None | Some("auto") => anicraft_doc::publish::SwfScriptTarget::Auto,
+        Some("action_script3") | Some("as3") => anicraft_doc::publish::SwfScriptTarget::ActionScript3,
+        Some("action_script2") | Some("as2") => anicraft_doc::publish::SwfScriptTarget::ActionScript2,
+        Some(other) => return Err(EngineError::Param(format!("unknown script_target '{other}' (expected auto, action_script3 or action_script2)"))),
+    };
     if external_as3 || as3_compiler.is_some() {
         let origin = if crate::access::active() { anicraft_swf_as3c::Origin::Automation } else { anicraft_swf_as3c::Origin::Local };
         let req = as3_compiler.map(std::ffi::OsStr::new);
@@ -1044,7 +1050,7 @@ fn export_swf(s: &mut Session, p: &Value) -> Result<Value> {
         if crate::vfs::in_memory() {
             return Err(EngineError::State("external AS3 compilation requires a local compiler and cannot run in a web browser".into()));
         }
-        let asset_opts = anicraft_swf::ExportOptions { compress: false, version, use_network };
+        let asset_opts = anicraft_swf::ExportOptions { compress: false, version: version.max(10), use_network, script_target: anicraft_doc::publish::SwfScriptTarget::ActionScript3 };
         let assets = anicraft_swf::export(&s.doc, &asset_opts).map_err(EngineError::Format)?;
         let extracted = anicraft_swf_as3c::extract_document_as3(&s.doc).map_err(|e| EngineError::Format(e.to_string()))?;
         let linkage = extracted.linkage_entries();
@@ -1079,7 +1085,7 @@ fn export_swf(s: &mut Session, p: &Value) -> Result<Value> {
             "notes": assets.report.notes,
         }));
     }
-    let opts = anicraft_swf::ExportOptions { compress: opt_bool(p, "compress")?.unwrap_or(true), version, use_network };
+    let opts = anicraft_swf::ExportOptions { compress: opt_bool(p, "compress")?.unwrap_or(true), version, use_network, script_target };
     let out = anicraft_swf::export(&s.doc, &opts).map_err(EngineError::Format)?;
     crate::vfs::write(&path, &out.swf)?;
     Ok(json!({

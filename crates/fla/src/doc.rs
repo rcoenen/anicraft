@@ -820,11 +820,6 @@ fn instance(inst: &archive::InstanceRec, ctx: &mut Ctx) -> Option<Element> {
     } else if inst.track_as_menu {
         ctx.report.skip("button track-as-menu settings (left out)");
     }
-    // Older documents put handlers (`on (release) { … }`) on instances; only frame scripts
-    // have a place yet (as in the XFL importer).
-    if !inst.script.trim().is_empty() {
-        ctx.report.skip("scripts on instances (left out; frame scripts are kept)");
-    }
     let m = inst.matrix;
     // The stored point is the transformation point placed by the matrix: back into the
     // instance's own space. Kept only when the artist moved it off the registration point.
@@ -837,6 +832,10 @@ fn instance(inst: &archive::InstanceRec, ctx: &mut Ctx) -> Option<Element> {
         color: color_effect(&inst.color),
         kind: ElementKind::Symbol { symbol, loop_mode, first_frame: u32::from(inst.first_frame).min(MAX_FRAME), blend, filters: Vec::new(), events: Vec::new(), pivot },
     };
+    if !inst.script.trim().is_empty() {
+        ctx.doc.set_instance_script(e.id, inst.script.clone());
+        ctx.report.keep("scripts on instances");
+    }
     let name = inst.name.trim();
     if !name.is_empty() {
         if anicraft_doc::actions::valid_instance_name(name) {
