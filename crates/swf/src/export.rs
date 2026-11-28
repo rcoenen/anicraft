@@ -570,18 +570,21 @@ struct Placement {
     clip_actions: Vec<anicraft_avm1::ClipHandler>,
 }
 
-fn place_object3(p: &Placement, is_move: bool) -> Vec<u8> {
+fn place_object3(p: &Placement, prev: Option<&Placement>) -> Vec<u8> {
     let mut w = Writer::new();
+    let is_move = prev.is_some_and(|q| q.character == p.character);
     let has_clip_actions = !is_move && !p.clip_actions.is_empty();
     let has_clip = p.clip.is_some();
     let has_name = !p.name.is_empty();
     let has_ratio = p.ratio.is_some();
-    let has_color = !p.color.is_identity();
+    // On a move, emit CXFORM even when returning to identity so the player resets the previous tint/alpha.
+    let has_color = !p.color.is_identity() || prev.is_some_and(|q| q.color != p.color);
     let has_matrix = true;
     let has_character = !is_move;
     let has_filters = !p.filters.is_empty();
     let blend = p.blend.filter(|&b| b != 0);
-    let has_blend = blend.is_some();
+    let reset_blend = blend.is_none() && prev.is_some_and(|q| q.blend.is_some());
+    let has_blend = blend.is_some() || reset_blend;
     // SWF v19 PlaceObject3: two separate flag bytes.
     let flags1: u8 = (u8::from(has_clip_actions) << 7)
         | (u8::from(has_clip) << 6)
@@ -617,7 +620,8 @@ fn place_object3(p: &Placement, is_move: bool) -> Vec<u8> {
         w.bytes(&filter_list_body(&p.filters));
     }
     if has_blend {
-        w.u8(blend.unwrap_or(0));
+        // 1 = Normal when resetting from a previous non-normal blend mode.
+        w.u8(blend.unwrap_or(1));
     }
     if has_clip_actions {
         // SWF 6+ CLIPACTIONS: Reserved (UI16=0), AllEventFlags (UI32), records, EndFlag (UI32=0).
@@ -766,10 +770,9 @@ fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, as2_files: &[(Str
         ids.extend(prev.keys().copied());
         for id in &ids {
             match (cur.get(id), prev.get(id)) {
-                (Some(p), None) => body.bytes(&place_object3(p, false)),
+                (Some(p), None) => body.bytes(&place_object3(p, None)),
                 (Some(p), Some(q)) if p != q => {
-                    let is_move = p.character == q.character;
-                    body.bytes(&place_object3(p, is_move));
+                    body.bytes(&place_object3(p, Some(q)));
                 }
                 (None, Some(_)) => {
                     let mut w = Writer::new();
