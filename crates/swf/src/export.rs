@@ -194,6 +194,8 @@ struct Dict {
     next: u16,
     shapes: HashMap<String, u16>,
     sprites: HashMap<SymbolId, u16>,
+    /// Single-frame snapshots of Graphic symbols (`LoopMode::SingleFrame`), keyed by `(symbol, frame)`.
+    graphic_frames: HashMap<(SymbolId, u32), u16>,
     buttons: HashMap<SymbolId, u16>,
     /// Per-instance `DefineButton2` IDs for buttons carrying AVM1 `on(...)` scripts.
     button_instances: HashMap<ElementId, u16>,
@@ -210,6 +212,7 @@ impl Dict {
             next: 1,
             shapes: HashMap::new(),
             sprites: HashMap::new(),
+            graphic_frames: HashMap::new(),
             buttons: HashMap::new(),
             button_instances: HashMap::new(),
             bitmaps: HashMap::new(),
@@ -850,7 +853,7 @@ fn layer_skipped(tl: &Timeline, idx: usize) -> bool {
 fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
     match &el.kind {
         ElementKind::Shape(s) => Some(emit_shape(doc, s, dict, defs)),
-        ElementKind::Symbol { symbol, .. } => {
+        ElementKind::Symbol { symbol, loop_mode, first_frame, .. } => {
             let sym = doc.symbol(*symbol)?;
             Some(match sym.kind {
                 SymbolKind::Button => {
@@ -881,6 +884,9 @@ fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, as2_files: &[(S
                         }
                         id
                     }
+                }
+                SymbolKind::Graphic if *loop_mode == anicraft_doc::LoopMode::SingleFrame => {
+                    emit_graphic_single_frame(doc, sym, *first_frame, is_avm1, as2_files, dict, defs, report)
                 }
                 _ => emit_sprite(doc, sym, is_avm1, as2_files, dict, defs, report),
             })
@@ -1040,6 +1046,72 @@ fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, as2_files: &[(String
     w.u16(id);
     w.u16(sym.timeline.frame_count().min(u16::MAX as u32) as u16);
     w.bytes(&body);
+    defs.bytes(&tag(TAG_DEFINE_SPRITE, &w.into_bytes()));
+    id
+}
+
+/// Emit a 1-frame `DefineSprite` holding only `first_frame` of a `SymbolKind::Graphic` placed
+/// with `LoopMode::SingleFrame` so it stays fixed on that pose instead of looping.
+#[allow(clippy::too_many_arguments)]
+fn emit_graphic_single_frame(
+    doc: &Document,
+    sym: &Symbol,
+    first_frame: u32,
+    is_avm1: bool,
+    as2_files: &[(String, String)],
+    dict: &mut Dict,
+    defs: &mut Writer,
+    report: &mut ExportReport,
+) -> u16 {
+    let fc = sym.timeline.frame_count().max(1);
+    let target = first_frame.min(fc - 1);
+    if let Some(&id) = dict.graphic_frames.get(&(sym.id, target)) {
+        return id;
+    }
+    let id = dict.alloc();
+    dict.graphic_frames.insert((sym.id, target), id);
+
+    let depths = assign_depths(&sym.timeline);
+    let mut body = Writer::new();
+    for (idx, layer) in sym.timeline.layers.iter().enumerate() {
+        if layer_skipped(&sym.timeline, idx) {
+            continue;
+        }
+        let opacity = sym.timeline.layer_opacity(idx);
+        if let Some((_, elements)) = evaluate_layer_elements(layer, target) {
+            for el in expand_groups(&elements).into_owned() {
+                let depth = depths.depth.get(&el.id).copied().unwrap_or(0);
+                if depth == 0 {
+                    continue;
+                }
+                let Some(character) = emit_element_def(doc, &el, is_avm1, as2_files, dict, defs, report) else { continue };
+                let mut color = el.color.transform();
+                if opacity < 1.0 - 1e-4 {
+                    color.mul[3] *= opacity;
+                    color.add[3] *= opacity;
+                }
+                let p = Placement {
+                    depth,
+                    character,
+                    matrix: twips_matrix(&el.transform),
+                    color,
+                    blend: None,
+                    filters: Vec::new(),
+                    clip: depths.clip.get(&el.id).copied(),
+                    name: el.name.clone(),
+                    ratio: None,
+                    clip_actions: Vec::new(),
+                };
+                body.bytes(&place_object3(&p, None));
+            }
+        }
+    }
+    body.bytes(&tag(TAG_SHOW_FRAME, &[]));
+    body.bytes(&tag(TAG_END, &[]));
+    let mut w = Writer::new();
+    w.u16(id);
+    w.u16(1);
+    w.bytes(&body.into_bytes());
     defs.bytes(&tag(TAG_DEFINE_SPRITE, &w.into_bytes()));
     id
 }
