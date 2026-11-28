@@ -1043,12 +1043,22 @@ fn emit_button(
     }
 
     // Build button records first so we know `ActionOffset` when `handlers` is non-empty.
+    // A button's timeline frames 0..4 are Up, Over, Down, Hit. In Flash/SWF, a button without a
+    // Hit record (bit 3) has an empty hit area and cannot be clicked; fall back to Up (frame 0)
+    // when Hit (or Down) has no frame of its own.
     let mut rec = Writer::new();
+    let fc = sym.timeline.frame_count();
     for (state, flag_bit) in [(0u32, 0u8), (1, 1), (2, 2), (3, 3)] {
-        if state >= sym.timeline.frame_count() {
+        let src_frame = if state < fc {
+            state
+        } else if flag_bit == 3 {
+            0
+        } else if flag_bit == 2 && fc > 1 {
+            1
+        } else {
             continue;
-        }
-        emit_button_state(doc, &sym.timeline, state, flag_bit, is_avm1, as2_files, dict, defs, report, &mut rec);
+        };
+        emit_button_state(doc, &sym.timeline, src_frame, flag_bit, is_avm1, as2_files, dict, defs, report, &mut rec);
     }
     rec.u8(0); // end of button records
     let rec_bytes = rec.into_bytes();
