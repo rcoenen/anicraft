@@ -617,6 +617,17 @@ impl Compiler {
                 let body_bytes = self.compile_nested_body(body);
                 self.em.define_function("", params, &body_bytes);
             }
+            Expr::Seq(items) => {
+                if let Some((last, head)) = items.split_last() {
+                    for e in head {
+                        self.expr(e);
+                        self.em.op(OP_POP);
+                    }
+                    self.expr(last);
+                } else {
+                    self.em.push_undefined();
+                }
+            }
         }
     }
 

@@ -65,6 +65,7 @@ pub struct Token {
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;

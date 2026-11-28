@@ -36,6 +36,7 @@ const TAG_DEFINE_SPRITE: u16 = 39;
 const TAG_FRAME_LABEL: u16 = 43;
 const TAG_SOUND_STREAM_HEAD2: u16 = 45;
 const TAG_EXPORT_ASSETS: u16 = 56;
+const TAG_DO_INIT_ACTION: u16 = 59;
 const TAG_FILE_ATTRIBUTES: u16 = 69;
 const TAG_PLACE_OBJECT3: u16 = 70;
 const TAG_DEFINE_SCALING_GRID: u16 = 78;
@@ -47,7 +48,7 @@ fn twips(v: f32) -> i32 {
 }
 
 /// Export options.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ExportOptions {
     /// zlib `CWS` (true) or uncompressed `FWS` (false).
     pub compress: bool,
@@ -57,11 +58,19 @@ pub struct ExportOptions {
     pub use_network: bool,
     /// Script VM target (`Auto` picks AVM1 if the document has AS1/AS2 scripts, else AVM2).
     pub script_target: SwfScriptTarget,
+    /// Sibling `.as` files `(filename, source)` for AVM1 `#include` and `DoInitAction` classes.
+    pub as2_files: Vec<(String, String)>,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { compress: true, version: 10, use_network: false, script_target: SwfScriptTarget::Auto }
+        ExportOptions {
+            compress: true,
+            version: 10,
+            use_network: false,
+            script_target: SwfScriptTarget::Auto,
+            as2_files: Vec::new(),
+        }
     }
 }
 
@@ -98,7 +107,11 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<SwfExport, String>
     let frames = doc.frame_count();
     report.frames = frames;
 
-    emit_movie(doc, is_avm1, &mut dict, &mut defs, &mut root, &mut report)?;
+    emit_movie(doc, is_avm1, &opts.as2_files, &mut dict, &mut defs, &mut root, &mut report)?;
+
+    // Deduplicate notes while preserving first-seen order.
+    let mut seen_notes = HashSet::new();
+    report.notes.retain(|n| seen_notes.insert(n.clone()));
 
     let mut body = Writer::new();
     body.rect(0, twips(doc.stage.width as f32), 0, twips(doc.stage.height as f32));
@@ -213,20 +226,83 @@ impl Dict {
 }
 
 /// The whole movie: every scene's timeline, one after the other, on the root timeline.
-fn emit_movie(doc: &Document, is_avm1: bool, dict: &mut Dict, defs: &mut Writer, root: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+fn emit_movie(
+    doc: &Document,
+    is_avm1: bool,
+    as2_files: &[(String, String)],
+    dict: &mut Dict,
+    defs: &mut Writer,
+    root: &mut Writer,
+    report: &mut ExportReport,
+) -> Result<(), String> {
+    if is_avm1 && !as2_files.is_empty() {
+        emit_avm1_init_classes(as2_files, dict, defs, report);
+    }
     for scene in &doc.scenes {
-        emit_timeline(doc, &scene.timeline, is_avm1, dict, defs, root, report)?;
+        emit_timeline(doc, &scene.timeline, is_avm1, as2_files, dict, defs, root, report)?;
     }
     if is_avm1 {
-        emit_avm1_exports(doc, dict, defs, report);
+        emit_avm1_exports(doc, as2_files, dict, defs, report);
     } else {
         emit_avm2(doc, dict, defs, report);
     }
     Ok(())
 }
 
+/// Compile sibling AS2 class `.as` files into `DoInitAction` (tag 59) tags so `_global.<Class>`
+/// is registered before frame 1 runs.
+fn emit_avm1_init_classes(as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) {
+    for (filename, src) in as2_files {
+        let expanded = expand_includes(src, as2_files, 0);
+        match anicraft_avm1::compile_as2_class(&expanded) {
+            Ok((_class_name, actions)) => {
+                // Attach each DoInitAction to a dedicated empty helper sprite so Flash/Ruffle executes it once.
+                let sprite_id = dict.alloc();
+                let mut sp = Writer::new();
+                sp.u16(sprite_id);
+                sp.u16(1);
+                sp.bytes(&tag(TAG_SHOW_FRAME, &[]));
+                sp.bytes(&tag(TAG_END, &[]));
+                defs.bytes(&tag(TAG_DEFINE_SPRITE, &sp.into_bytes()));
+
+                let mut init = Writer::new();
+                init.u16(sprite_id);
+                init.bytes(&actions);
+                defs.bytes(&tag(TAG_DO_INIT_ACTION, &init.into_bytes()));
+                report.scripts_compiled += 1;
+            }
+            Err(e) if expanded.contains("class ") => {
+                report.scripts_unsupported += 1;
+                report.notes.push(format!("AS2 class file '{filename}' could not be compiled ({e})"));
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Resolve `#include "file.as"` directives in an AS1/AS2 script against `as2_files`.
+fn expand_includes(src: &str, as2_files: &[(String, String)], depth: usize) -> String {
+    if depth >= 4 || as2_files.is_empty() || !src.contains("#include") {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    for line in src.split_inclusive(['\n', '\r']) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#include") {
+            let target = rest.trim().trim_matches(['"', '\'']);
+            if let Some((_, inc_src)) = as2_files.iter().find(|(name, _)| name == target || name.ends_with(&format!("/{target}"))) {
+                out.push_str(&expand_includes(inc_src, as2_files, depth + 1));
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// Emit `ExportAssets` (tag 56) for linked library symbols so AVM1 `attachMovie` can instantiate them.
-fn emit_avm1_exports(doc: &Document, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) {
+fn emit_avm1_exports(doc: &Document, as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) {
     let mut exports: Vec<(u16, String)> = Vec::new();
     for sym in &doc.library {
         let Some(linkage) = &sym.linkage else { continue };
@@ -235,7 +311,7 @@ fn emit_avm1_exports(doc: &Document, dict: &mut Dict, defs: &mut Writer, report:
         }
         let char_id = match sym.kind {
             SymbolKind::Button => emit_button(doc, sym, &[], dict, defs),
-            _ => emit_sprite(doc, sym, true, dict, defs, report),
+            _ => emit_sprite(doc, sym, true, as2_files, dict, defs, report),
         };
         exports.push((char_id, linkage.class.clone()));
     }
@@ -575,7 +651,7 @@ struct MorphSpan {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
     let n = tl.frame_count();
     let depths = assign_depths(tl);
     let morphs = detect_morph_spans(tl, dict, defs, report)?;
@@ -635,7 +711,7 @@ fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, dict: &mut Dict, 
                     if depth == 0 {
                         continue;
                     }
-                    let Some(character) = emit_element_def(doc, &el, is_avm1, dict, defs, report) else { continue };
+                    let Some(character) = emit_element_def(doc, &el, is_avm1, as2_files, dict, defs, report) else { continue };
                     let mut color = el.color.transform();
                     if opacity < 1.0 - 1e-4 {
                         color.mul[3] *= opacity;
@@ -716,7 +792,8 @@ fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, dict: &mut Dict, 
                     if src.text.trim().is_empty() {
                         continue;
                     }
-                    match anicraft_avm1::compile_frame_script(&src.text) {
+                    let expanded = expand_includes(&src.text, as2_files, 0);
+                    match anicraft_avm1::compile_frame_script(&expanded) {
                         Ok(bytes) => {
                             body.bytes(&tag(TAG_DO_ACTION, &bytes));
                             report.scripts_compiled += 1;
@@ -744,7 +821,7 @@ fn layer_skipped(tl: &Timeline, idx: usize) -> bool {
 
 /// Emits the definition of `el` to `defs` and returns its character id, or `None` when it draws
 /// nothing (a camera).
-fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
+fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
     match &el.kind {
         ElementKind::Shape(s) => Some(emit_shape(doc, s, dict, defs)),
         ElementKind::Symbol { symbol, .. } => {
@@ -779,7 +856,7 @@ fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, dict: &mut Dict
                         id
                     }
                 }
-                _ => emit_sprite(doc, sym, is_avm1, dict, defs, report),
+                _ => emit_sprite(doc, sym, is_avm1, as2_files, dict, defs, report),
             })
         }
         ElementKind::Text(t) => Some(emit_text(t, dict, defs, report)),
@@ -913,7 +990,7 @@ fn emit_text(t: &TextBlock, dict: &mut Dict, defs: &mut Writer, report: &mut Exp
     id
 }
 
-fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> u16 {
+fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> u16 {
     if let Some(&id) = dict.sprites.get(&sym.id) {
         return id;
     }
@@ -921,7 +998,7 @@ fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, dict: &mut Dict, def
     dict.sprites.insert(sym.id, id);
 
     let mut body = Writer::new();
-    emit_timeline(doc, &sym.timeline, is_avm1, dict, defs, &mut body, report).ok();
+    emit_timeline(doc, &sym.timeline, is_avm1, as2_files, dict, defs, &mut body, report).ok();
 
     // A Graphic symbol with a scaling grid.
     if let Some(grid) = sym.scale_grid {

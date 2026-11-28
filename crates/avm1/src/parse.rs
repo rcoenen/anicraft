@@ -501,7 +501,18 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_assign()
+        let first = self.parse_assign()?;
+        if !self.eat(Tok::Comma) {
+            return Ok(first);
+        }
+        let mut items = vec![first];
+        loop {
+            items.push(self.parse_assign()?);
+            if !self.eat(Tok::Comma) {
+                break;
+            }
+        }
+        Ok(Expr::Seq(items))
     }
 
     fn parse_assign(&mut self) -> Result<Expr, String> {

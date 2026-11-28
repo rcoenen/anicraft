@@ -40,6 +40,7 @@ pub enum Expr {
     ArrayLit(Vec<Expr>),
     ObjectLit(Vec<(String, Expr)>),
     FunctionLit { params: Vec<String>, body: Vec<Stmt> },
+    Seq(Vec<Expr>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -189,13 +189,37 @@ pub fn folder_paths(folders: &[Folder]) -> HashMap<ItemId, String> {
     out
 }
 
-/// A library symbol's parent folder: its entry continues, after the label, item id and type
-/// byte at `after` (the type byte's offset + 1), with a string, `u32 1` and the identity block.
-pub fn symbol_parent(contents: &[u8], after: usize) -> Option<ItemId> {
+/// A library symbol's parent folder and optional ActionScript linkage identifier: its entry
+/// continues, after the label, item id and type byte at `after` (the type byte's offset + 1),
+/// with a string, `u32 1`, the identity block, and the common settings (`u32 0`, `u32 7`, `u8`,
+/// followed by the linkage identifier, class and URL strings).
+pub fn symbol_meta(contents: &[u8], after: usize) -> Option<(ItemId, Option<String>)> {
     let mut r = Reader { d: contents, at: after };
     r.skip_string()?;
     r.expect(1)?;
-    r.identity().map(|(parent, _)| parent)
+    let (parent, _) = r.identity()?;
+    let linkage = (|| {
+        r.expect(0)?;
+        r.expect(7)?;
+        r.u8()?;
+        let id_str = r.string()?;
+        let class_str = r.string()?;
+        let _url_str = r.string()?;
+        let chosen = if !id_str.trim().is_empty() {
+            id_str.trim().to_string()
+        } else if !class_str.trim().is_empty() {
+            class_str.trim().to_string()
+        } else {
+            return None;
+        };
+        Some(chosen)
+    })();
+    Some((parent, linkage))
+}
+
+/// A library symbol's parent folder.
+pub fn symbol_parent(contents: &[u8], after: usize) -> Option<ItemId> {
+    symbol_meta(contents, after).map(|(p, _)| p)
 }
 
 /// The bitmap and sound items, each found at its class tag (a `CMediaBits` / `CMediaSound`

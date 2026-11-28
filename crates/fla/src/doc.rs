@@ -101,6 +101,8 @@ pub struct LibraryItem {
     pub kind: u8,
     /// The folder it sits in, when its entry says (`library::ROOT`: the library's root).
     pub parent: Option<ItemId>,
+    /// Optional ActionScript linkage identifier (`Export for ActionScript`).
+    pub linkage: Option<String>,
 }
 
 /// What the mapping needs while it builds timelines.
@@ -218,7 +220,11 @@ pub(crate) fn import_limited(data: &[u8], max_converted: usize, max_edges: usize
             1 => SymbolKind::Button,
             _ => SymbolKind::MovieClip,
         };
-        doc.library.push(Arc::new(Symbol { id, name: item.label.clone(), kind, linkage: None, scale_grid: None, scale_grid_kept: None, timeline }));
+        let linkage = item.linkage.as_ref().map(|class| anicraft_doc::Linkage {
+            class: class.clone(),
+            base: String::new(),
+        });
+        doc.library.push(Arc::new(Symbol { id, name: item.label.clone(), kind, linkage, scale_grid: None, scale_grid_kept: None, timeline }));
         place_in_folder(&mut doc, &folders, item.parent, DocItem::Symbol(id));
         report.keep("library symbols");
     }
@@ -1032,8 +1038,11 @@ pub fn library_items(contents: &[u8]) -> Vec<LibraryItem> {
                         if let (Some(id), Some(kind)) = (id, kind)
                             && (name.starts_with("S ") || name.starts_with("Symbol "))
                         {
-                            let parent = library::symbol_parent(contents, end + 5);
-                            out.push(LibraryItem { stream: name, label, id, kind, parent });
+                            let (parent, linkage) = match library::symbol_meta(contents, end + 5) {
+                                Some((p, l)) => (Some(p), l),
+                                None => (None, None),
+                            };
+                            out.push(LibraryItem { stream: name, label, id, kind, parent, linkage });
                         }
                         break;
                     }

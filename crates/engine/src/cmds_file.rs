@@ -1050,7 +1050,13 @@ fn export_swf(s: &mut Session, p: &Value) -> Result<Value> {
         if crate::vfs::in_memory() {
             return Err(EngineError::State("external AS3 compilation requires a local compiler and cannot run in a web browser".into()));
         }
-        let asset_opts = anicraft_swf::ExportOptions { compress: false, version: version.max(10), use_network, script_target: anicraft_doc::publish::SwfScriptTarget::ActionScript3 };
+        let asset_opts = anicraft_swf::ExportOptions {
+            compress: false,
+            version: version.max(10),
+            use_network,
+            script_target: anicraft_doc::publish::SwfScriptTarget::ActionScript3,
+            as2_files: Vec::new(),
+        };
         let assets = anicraft_swf::export(&s.doc, &asset_opts).map_err(EngineError::Format)?;
         let extracted = anicraft_swf_as3c::extract_document_as3(&s.doc).map_err(|e| EngineError::Format(e.to_string()))?;
         let linkage = extracted.linkage_entries();
@@ -1085,7 +1091,9 @@ fn export_swf(s: &mut Session, p: &Value) -> Result<Value> {
             "notes": assets.report.notes,
         }));
     }
-    let opts = anicraft_swf::ExportOptions { compress: opt_bool(p, "compress")?.unwrap_or(true), version, use_network, script_target };
+    let doc_path = s.path.as_deref().or_else(|| s.imported.as_ref().map(|i| i.source.as_path()));
+    let as2_files = collect_sibling_as2_files(doc_path);
+    let opts = anicraft_swf::ExportOptions { compress: opt_bool(p, "compress")?.unwrap_or(true), version, use_network, script_target, as2_files };
     let out = anicraft_swf::export(&s.doc, &opts).map_err(EngineError::Format)?;
     crate::vfs::write(&path, &out.swf)?;
     Ok(json!({
@@ -1098,6 +1106,40 @@ fn export_swf(s: &mut Session, p: &Value) -> Result<Value> {
         "report": out.report.notes.join(" "),
         "notes": out.report.notes,
     }))
+}
+
+/// Read up to 64 sibling `.as` files next to the document (honoring automation read roots).
+fn collect_sibling_as2_files(doc_path: Option<&std::path::Path>) -> Vec<(String, String)> {
+    const MAX_AS_FILES: usize = 64;
+    const MAX_AS_BYTES: usize = 256 * 1024;
+    if crate::vfs::in_memory() {
+        return Vec::new();
+    }
+    let Some(dir) = doc_path.and_then(std::path::Path::parent) else { return Vec::new() };
+    if crate::access::check(dir, crate::access::Access::Read).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("as")))
+        .collect();
+    paths.sort();
+    let mut out = Vec::new();
+    for p in paths.into_iter().take(MAX_AS_FILES) {
+        if crate::access::check(&p, crate::access::Access::Read).is_err() {
+            continue;
+        }
+        if let Ok(bytes) = crate::vfs::read(&p)
+            && bytes.len() <= MAX_AS_BYTES
+            && let Ok(text) = String::from_utf8(bytes)
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            out.push((name.to_string(), text));
+        }
+    }
+    out
 }
 
 fn export_gif(s: &mut Session, p: &Value) -> Result<Value> {
