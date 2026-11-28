@@ -244,7 +244,9 @@ pub fn media_items(contents: &[u8], has_stream: impl Fn(&str) -> bool) -> (Vec<M
         } else {
             None
         };
-        let referenced = contents.get(i - 1) == Some(&0x80);
+        // An MFC class reference has bit 15 set (0x8000 | index); in large libraries the index
+        // exceeds 255, so the high byte at `i - 1` is 0x81, 0x82, ... (any byte with bit 7 set).
+        let referenced = contents.get(i - 1).is_some_and(|&b| b & 0x80 != 0);
         if declared.is_none() && !referenced {
             i += 1;
             continue;
@@ -282,7 +284,7 @@ fn media_at(contents: &[u8], at: usize, declared: Option<MediaKind>) -> Option<(
     let identity_end = r.at;
     // The common settings, then the class's own.
     let tail = (|| {
-        r.expect(0)?;
+        r.u32()?; // linkage flags (0 when not exported, non-zero when exported for ActionScript)
         r.expect(7)?;
         r.u8()?;
         for _ in 0..3 {
