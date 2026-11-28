@@ -8,6 +8,7 @@ pub const OP_NEXT_FRAME: u8 = 0x04;
 pub const OP_PREV_FRAME: u8 = 0x05;
 pub const OP_PLAY: u8 = 0x06;
 pub const OP_STOP: u8 = 0x07;
+pub const OP_STOP_SOUNDS: u8 = 0x09;
 pub const OP_SUBTRACT: u8 = 0x0B;
 pub const OP_MULTIPLY: u8 = 0x0C;
 pub const OP_DIVIDE: u8 = 0x0D;

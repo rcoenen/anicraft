@@ -9,7 +9,7 @@ use crate::bytecode::{
     OP_ENUMERATE2, OP_EQUALS2, OP_EXTENDS, OP_GET_MEMBER, OP_GET_VARIABLE, OP_GREATER, OP_INIT_ARRAY, OP_INIT_OBJECT,
     OP_INSTANCE_OF, OP_LESS2, OP_MODULO, OP_MULTIPLY, OP_NEW_METHOD, OP_NEW_OBJECT, OP_NEXT_FRAME, OP_NOT, OP_PLAY,
     OP_POP, OP_PREV_FRAME, OP_PUSH_DUPLICATE, OP_RETURN, OP_SET_MEMBER, OP_SET_VARIABLE, OP_STACK_SWAP, OP_STOP,
-    OP_STRICT_EQUALS, OP_SUBTRACT, OP_THROW, OP_TO_NUMBER, OP_TRACE, OP_TYPEOF,
+    OP_STOP_SOUNDS, OP_STRICT_EQUALS, OP_SUBTRACT, OP_THROW, OP_TO_NUMBER, OP_TRACE, OP_TYPEOF,
 };
 
 struct LoopCtx {
@@ -406,6 +406,10 @@ impl Compiler {
         match (name.as_str(), args.as_slice()) {
             ("stop", []) => {
                 self.em.op(OP_STOP);
+                true
+            }
+            ("stopAllSounds", []) => {
+                self.em.op(OP_STOP_SOUNDS);
                 true
             }
             ("play", []) => {
