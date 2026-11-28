@@ -238,8 +238,9 @@ fn emit_movie(
     if is_avm1 && !as2_files.is_empty() {
         emit_avm1_init_classes(as2_files, dict, defs, report);
     }
+    let mut carry_depths: Vec<u16> = Vec::new();
     for scene in &doc.scenes {
-        emit_timeline(doc, &scene.timeline, is_avm1, as2_files, dict, defs, root, report)?;
+        carry_depths = emit_timeline(doc, &scene.timeline, is_avm1, as2_files, &carry_depths, dict, defs, root, report)?;
     }
     if is_avm1 {
         emit_avm1_exports(doc, as2_files, dict, defs, report);
@@ -655,7 +656,17 @@ struct MorphSpan {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+fn emit_timeline(
+    doc: &Document,
+    tl: &Timeline,
+    is_avm1: bool,
+    as2_files: &[(String, String)],
+    clear_depths: &[u16],
+    dict: &mut Dict,
+    defs: &mut Writer,
+    body: &mut Writer,
+    report: &mut ExportReport,
+) -> Result<Vec<u16>, String> {
     let n = tl.frame_count();
     let depths = assign_depths(tl);
     let morphs = detect_morph_spans(tl, dict, defs, report)?;
@@ -672,6 +683,15 @@ fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, as2_files: &[(Str
 
     let mut prev: HashMap<ElementId, Placement> = HashMap::new();
     for frame in 0..n {
+        // When a new scene begins on the root timeline, remove every display object left on stage
+        // by the previous scene before placing this scene's frame 0.
+        if frame == 0 {
+            for &d in clear_depths {
+                let mut w = Writer::new();
+                w.u16(d);
+                body.bytes(&tag(TAG_REMOVE_OBJECT2, &w.into_bytes()));
+            }
+        }
         // Emit sounds that start on this frame (event/start/stop), then stream heads.
         emit_frame_sounds(doc, tl, frame, dict, defs, body, report)?;
         if let Some(names) = labels.get(&frame) {
@@ -812,7 +832,10 @@ fn emit_timeline(doc: &Document, tl: &Timeline, is_avm1: bool, as2_files: &[(Str
 
         body.bytes(&tag(TAG_SHOW_FRAME, &[]));
     }
-    Ok(())
+    let mut live: Vec<u16> = prev.values().map(|p| p.depth).collect();
+    live.sort_unstable();
+    live.dedup();
+    Ok(live)
 }
 
 fn layer_skipped(tl: &Timeline, idx: usize) -> bool {
@@ -1001,7 +1024,7 @@ fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, as2_files: &[(String
     dict.sprites.insert(sym.id, id);
 
     let mut body = Writer::new();
-    emit_timeline(doc, &sym.timeline, is_avm1, as2_files, dict, defs, &mut body, report).ok();
+    emit_timeline(doc, &sym.timeline, is_avm1, as2_files, &[], dict, defs, &mut body, report).ok();
 
     // A Graphic symbol with a scaling grid.
     if let Some(grid) = sym.scale_grid {
