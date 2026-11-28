@@ -275,6 +275,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "anicraft-avm1"
+version = "0.3.0"
+
+[[package]]
 name = "anicraft-avm2"
 version = "0.3.0"
 dependencies = [
@@ -449,6 +453,7 @@ version = "0.3.0"
 dependencies = [
  "anicraft-actions",
  "anicraft-audio",
+ "anicraft-avm1",
  "anicraft-avm2",
  "anicraft-doc",
  "anicraft-geom",
