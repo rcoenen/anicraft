@@ -284,8 +284,8 @@ fn media_at(contents: &[u8], at: usize, declared: Option<MediaKind>) -> Option<(
     let identity_end = r.at;
     // The common settings, then the class's own.
     let tail = (|| {
-        r.u32()?; // linkage flags (0 when not exported, non-zero when exported for ActionScript)
-        r.expect(7)?;
+        r.u32()?;
+        let _flags = r.u32()?; // 7 (or 0x107 when exported for ActionScript)
         r.u8()?;
         for _ in 0..3 {
             r.skip_string()?;
@@ -302,7 +302,7 @@ fn media_at(contents: &[u8], at: usize, declared: Option<MediaKind>) -> Option<(
         r.u8()?;
         r.skip_string()?;
         r.u8()?;
-        r.expect(1)?;
+        let _marker = r.u32()?; // 0 in Flash 8, 1 in later versions
         match r.u8()? {
             0x03 => Some((MediaKind::Bitmap, None)),
             0x0A => {
