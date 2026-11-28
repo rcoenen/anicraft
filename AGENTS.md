@@ -17,6 +17,7 @@ crates/doc      L1  Document model, easing, timeline evaluation, the interactive
 crates/text     L1  Fonts on this computer, shaping and line layout into outlines (ADR 0012)
 crates/render   L2  CPU oracle renderer (coverage accumulation, paints, strokes, PNG)
 crates/xfl      L2  XFL/FLA import: own XML + zip readers, edges → paths (ADR 0009)
+crates/swf-as3c L2  External AS3 compiler orchestration and asset packaging
 crates/svg      L2  SVG import: shapes, groups, use, styles, gradients, clips/masks → mask layers, text
 crates/engine   L3  Session, undo (with gesture coalescing), command registry, .anicraft format
 crates/gpu      L3  wgpu stage renderer (the default stage): tile binning, compute coverage, bitmaps, filters (ADR 0019, 0029, 0032)

@@ -405,6 +405,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "anicraft-swf-as3c"
+version = "0.3.0"
+dependencies = [
+ "anicraft-doc",
+ "craft-xml 0.1.0 (git+https://github.com/storytold/craft-libs?rev=b67b9f90c50091a3090f93fa054c34e409edba11)",
+ "craft-zip 0.1.0 (git+https://github.com/storytold/craft-libs?rev=f0f4758c01581d79577b9bf5046c06f4e77b1f18)",
+ "miniz_oxide 0.8.9",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "anicraft-text"
 version = "0.3.0"
 dependencies = [
@@ -1323,7 +1335,7 @@ name = "craft-lottie"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=83cb1133dd2bdd0d655ba2300f88863f0f53db0b#83cb1133dd2bdd0d655ba2300f88863f0f53db0b"
 dependencies = [
- "craft-zip",
+ "craft-zip 0.1.0 (git+https://github.com/storytold/craft-libs?rev=83cb1133dd2bdd0d655ba2300f88863f0f53db0b)",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -1475,6 +1487,16 @@ dependencies = [
 name = "craft-zip"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=83cb1133dd2bdd0d655ba2300f88863f0f53db0b#83cb1133dd2bdd0d655ba2300f88863f0f53db0b"
+dependencies = [
+ "flate2",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
+name = "craft-zip"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=f0f4758c01581d79577b9bf5046c06f4e77b1f18#f0f4758c01581d79577b9bf5046c06f4e77b1f18"
 dependencies = [
  "flate2",
  "thiserror 2.0.21",
