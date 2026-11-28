@@ -4,12 +4,14 @@ use std::collections::HashSet;
 
 use crate::ast::{As2Class, AssignOp, BinOp, Expr, Stmt, UnaryOp, UpdateOp};
 use crate::bytecode::{
-    BranchPatch, Emitter, OP_ADD2, OP_BIT_AND, OP_BIT_LSHIFT, OP_BIT_OR, OP_BIT_RSHIFT, OP_BIT_URSHIFT, OP_BIT_XOR,
-    OP_CALL_FUNCTION, OP_CALL_METHOD, OP_DEFINE_LOCAL, OP_DEFINE_LOCAL2, OP_DELETE, OP_DELETE2, OP_DIVIDE,
-    OP_ENUMERATE2, OP_EQUALS2, OP_EXTENDS, OP_GET_MEMBER, OP_GET_VARIABLE, OP_GREATER, OP_INIT_ARRAY, OP_INIT_OBJECT,
+    BranchPatch, Emitter, OP_ADD2, OP_ASCII_TO_CHAR, OP_BIT_AND, OP_BIT_LSHIFT, OP_BIT_OR, OP_BIT_RSHIFT,
+    OP_BIT_URSHIFT, OP_BIT_XOR, OP_CALL_FUNCTION, OP_CALL_METHOD, OP_CHAR_TO_ASCII, OP_CLONE_SPRITE, OP_DEFINE_LOCAL,
+    OP_DEFINE_LOCAL2, OP_DELETE, OP_DELETE2, OP_DIVIDE, OP_END_DRAG, OP_ENUMERATE2, OP_EQUALS2, OP_EXTENDS,
+    OP_GET_MEMBER, OP_GET_TIME, OP_GET_URL2, OP_GET_VARIABLE, OP_GREATER, OP_INIT_ARRAY, OP_INIT_OBJECT,
     OP_INSTANCE_OF, OP_LESS2, OP_MODULO, OP_MULTIPLY, OP_NEW_METHOD, OP_NEW_OBJECT, OP_NEXT_FRAME, OP_NOT, OP_PLAY,
-    OP_POP, OP_PREV_FRAME, OP_PUSH_DUPLICATE, OP_RETURN, OP_SET_MEMBER, OP_SET_VARIABLE, OP_STACK_SWAP, OP_STOP,
-    OP_STOP_SOUNDS, OP_STRICT_EQUALS, OP_SUBTRACT, OP_THROW, OP_TO_NUMBER, OP_TRACE, OP_TYPEOF,
+    OP_POP, OP_PREV_FRAME, OP_PUSH_DUPLICATE, OP_RANDOM_NUMBER, OP_REMOVE_SPRITE, OP_RETURN, OP_SET_MEMBER,
+    OP_SET_VARIABLE, OP_STACK_SWAP, OP_START_DRAG, OP_STOP, OP_STOP_SOUNDS, OP_STRICT_EQUALS, OP_SUBTRACT, OP_THROW,
+    OP_TOGGLE_QUALITY, OP_TO_INTEGER, OP_TO_NUMBER, OP_TRACE, OP_TYPEOF,
 };
 
 struct LoopCtx {
@@ -412,6 +414,76 @@ impl Compiler {
                 self.em.op(OP_STOP_SOUNDS);
                 true
             }
+            ("toggleHighQuality", []) => {
+                self.em.op(OP_TOGGLE_QUALITY);
+                true
+            }
+            ("stopDrag", []) => {
+                self.em.op(OP_END_DRAG);
+                true
+            }
+            ("removeMovieClip", [target]) => {
+                self.expr(target);
+                self.em.op(OP_REMOVE_SPRITE);
+                true
+            }
+            ("duplicateMovieClip", [target, new_name, depth]) => {
+                self.expr(target);
+                self.expr(new_name);
+                self.expr(depth);
+                self.em.push_i32(16384);
+                self.em.op(OP_ADD2);
+                self.em.op(OP_CLONE_SPRITE);
+                true
+            }
+            ("startDrag", [target]) => {
+                self.em.push_i32(0); // constrain = false
+                self.em.push_i32(0); // lockcenter = false
+                self.expr(target);
+                self.em.op(OP_START_DRAG);
+                true
+            }
+            ("startDrag", [target, lock]) => {
+                self.em.push_i32(0); // constrain = false
+                self.expr(lock);
+                self.expr(target);
+                self.em.op(OP_START_DRAG);
+                true
+            }
+            ("startDrag", [target, lock, left, top, right, bottom]) => {
+                self.expr(left);
+                self.expr(top);
+                self.expr(right);
+                self.expr(bottom);
+                self.em.push_i32(1); // constrain = true
+                self.expr(lock);
+                self.expr(target);
+                self.em.op(OP_START_DRAG);
+                true
+            }
+            ("getURL", [url]) => {
+                self.expr(url);
+                self.em.push_str("");
+                self.em.action(OP_GET_URL2, &[0]);
+                true
+            }
+            ("getURL", [url, target]) => {
+                self.expr(url);
+                self.expr(target);
+                self.em.action(OP_GET_URL2, &[0]);
+                true
+            }
+            ("getURL", [url, target, method]) => {
+                self.expr(url);
+                self.expr(target);
+                let flags = match method {
+                    Expr::Str(s) if s.eq_ignore_ascii_case("GET") => 1u8,
+                    Expr::Str(s) if s.eq_ignore_ascii_case("POST") => 2u8,
+                    _ => 0u8,
+                };
+                self.em.action(OP_GET_URL2, &[flags]);
+                true
+            }
             ("play", []) => {
                 self.em.op(OP_PLAY);
                 true
@@ -613,6 +685,38 @@ impl Compiler {
                 self.em.patch_branch(to_end);
             }
             Expr::Call { callee, args } => {
+                // Expression-position AVM1 built-in opcodes (SWF v19 §4).
+                if let Expr::Ident(name) = callee.as_ref()
+                    && self.resolve_class_ident(name).is_none()
+                {
+                    match (name.as_str(), args.as_slice()) {
+                        ("getTimer", []) => {
+                            self.em.op(OP_GET_TIME);
+                            return;
+                        }
+                        ("random", [arg]) => {
+                            self.expr(arg);
+                            self.em.op(OP_RANDOM_NUMBER);
+                            return;
+                        }
+                        ("int", [arg]) => {
+                            self.expr(arg);
+                            self.em.op(OP_TO_INTEGER);
+                            return;
+                        }
+                        ("ord", [arg]) => {
+                            self.expr(arg);
+                            self.em.op(OP_CHAR_TO_ASCII);
+                            return;
+                        }
+                        ("chr", [arg]) => {
+                            self.expr(arg);
+                            self.em.op(OP_ASCII_TO_CHAR);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 // Push args in reverse order (last arg first), then arg count.
                 for a in args.iter().rev() {
                     self.expr(a);
@@ -870,5 +974,39 @@ mod tests {
         "#;
         let bytes = compile_frame_script(src).unwrap();
         assert_eq!(verify(&bytes), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bom_comma_operator_and_implicit_this_in_as2_class() {
+        let src = "\u{feff}class Vec2 { var x:Number; var y:Number; function Vec2(ax:Number, ay:Number) { x = ax; y = ay; for (var i = 0, j = 1; i < 2; i++, j++) { x += j; } } }";
+        let (name, bytes) = compile_as2_class(src).unwrap();
+        assert_eq!(name, "Vec2");
+        assert_eq!(verify(&bytes), Vec::<String>::new());
+        // Implicit `x = ax` must use OP_SET_MEMBER (0x4F) on `this`, not OP_SET_VARIABLE (0x1D).
+        assert!(bytes.contains(&0x4F), "AS2 class field write must use ActionSetMember");
+    }
+
+    #[test]
+    fn avm1_builtin_opcodes_emit_dedicated_instructions() {
+        let src = r#"
+            stopAllSounds();
+            var t = getTimer();
+            var r = random(10);
+            var n = int(3.7);
+            getURL("https://example.com", "_blank");
+            startDrag(this);
+            stopDrag();
+            removeMovieClip(this);
+        "#;
+        let bytes = compile_frame_script(src).unwrap();
+        assert_eq!(verify(&bytes), Vec::<String>::new());
+        assert!(bytes.contains(&0x09), "OP_STOP_SOUNDS");
+        assert!(bytes.contains(&0x34), "OP_GET_TIME");
+        assert!(bytes.contains(&0x30), "OP_RANDOM_NUMBER");
+        assert!(bytes.contains(&0x18), "OP_TO_INTEGER");
+        assert!(bytes.contains(&0x9A), "OP_GET_URL2");
+        assert!(bytes.contains(&0x27), "OP_START_DRAG");
+        assert!(bytes.contains(&0x28), "OP_END_DRAG");
+        assert!(bytes.contains(&0x25), "OP_REMOVE_SPRITE");
     }
 }

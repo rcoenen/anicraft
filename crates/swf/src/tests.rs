@@ -262,3 +262,46 @@ fn as2_frame_and_instance_scripts_auto_select_avm1_swf8() {
     let action_offset = u16::from_le_bytes([btn[3], btn[4]]);
     assert!(action_offset > 0, "DefineButton2 must have non-zero ActionOffset for on(release)");
 }
+
+#[test]
+fn multi_scene_export_removes_previous_scene_objects_before_next_scene() {
+    let mut doc = make_doc();
+    add_shape(&mut doc, GeomPath::rect(0.0, 0.0, 40.0, 40.0), Some(Paint::Solid(Rgba::hex(0xff0000))), None);
+    let mut scene2 = anicraft_doc::Scene::new("Scene 2");
+    let lid = LayerId(doc.alloc_id());
+    scene2.timeline.layers.push(Arc::new(Layer::new(lid, "Layer 1")));
+    doc.scenes.push(Arc::new(scene2));
+
+    let data = export_doc(&doc, false);
+    let swf = parse(&data).expect("parse");
+    // Between Scene 1's ShowFrame and Scene 2's ShowFrame, RemoveObject2 (tag 28) must clear Scene 1's shape.
+    let first_show = swf.tags.iter().position(|(c, _)| *c == 1).expect("first ShowFrame");
+    let has_remove_after = swf.tags[first_show + 1..].iter().any(|(c, _)| *c == 28);
+    assert!(has_remove_after, "Scene 2 must remove live objects from Scene 1 via RemoveObject2");
+}
+
+#[test]
+fn sibling_as2_class_emits_do_init_action_and_expands_includes() {
+    let mut doc = make_doc();
+    let tl = doc.timeline_mut(0);
+    let layer = Arc::make_mut(&mut tl.layers[0]);
+    let kf = Arc::make_mut(&mut layer.keyframes[0]);
+    kf.script = Some(anicraft_actions::FrameScript::Source(Arc::new(anicraft_actions::SourceScript::new(
+        anicraft_actions::Language::ActionScript1or2,
+        "#include \"helper.as\"\nvar h = new Hero();",
+    ))));
+
+    let opts = ExportOptions {
+        compress: false,
+        as2_files: vec![
+            ("helper.as".into(), "var ready = true;".into()),
+            ("Hero.as".into(), "\u{feff}class Hero { var hp:Number = 5; function Hero() { hp = 10; } }".into()),
+        ],
+        ..ExportOptions::default()
+    };
+    let out = export(&doc, &opts).expect("export");
+    assert_eq!(out.report.scripts_compiled, 2);
+    assert_eq!(out.report.scripts_unsupported, 0);
+    let swf = parse(&out.swf).expect("parse");
+    assert!(swf.tags.iter().any(|(c, _)| *c == 59), "DoInitAction tag 59 must be emitted for Hero.as");
+}
