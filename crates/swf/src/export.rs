@@ -310,7 +310,7 @@ fn emit_avm1_exports(doc: &Document, as2_files: &[(String, String)], dict: &mut 
             continue;
         }
         let char_id = match sym.kind {
-            SymbolKind::Button => emit_button(doc, sym, &[], dict, defs),
+            SymbolKind::Button => emit_button(doc, sym, &[], true, as2_files, dict, defs, report),
             _ => emit_sprite(doc, sym, true, as2_files, dict, defs, report),
         };
         exports.push((char_id, linkage.class.clone()));
@@ -852,7 +852,7 @@ fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, as2_files: &[(S
                         } else {
                             Vec::new()
                         };
-                        let id = emit_button(doc, sym, &handlers, dict, defs);
+                        let id = emit_button(doc, sym, &handlers, is_avm1, as2_files, dict, defs, report);
                         if !handlers.is_empty() {
                             dict.button_instances.insert(el.id, id);
                         }
@@ -1021,7 +1021,17 @@ fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, as2_files: &[(String
     id
 }
 
-fn emit_button(doc: &Document, sym: &Symbol, handlers: &[anicraft_avm1::ButtonHandler], dict: &mut Dict, defs: &mut Writer) -> u16 {
+#[allow(clippy::too_many_arguments)]
+fn emit_button(
+    doc: &Document,
+    sym: &Symbol,
+    handlers: &[anicraft_avm1::ButtonHandler],
+    is_avm1: bool,
+    as2_files: &[(String, String)],
+    dict: &mut Dict,
+    defs: &mut Writer,
+    report: &mut ExportReport,
+) -> u16 {
     if handlers.is_empty()
         && let Some(&id) = dict.buttons.get(&sym.id)
     {
@@ -1038,7 +1048,7 @@ fn emit_button(doc: &Document, sym: &Symbol, handlers: &[anicraft_avm1::ButtonHa
         if state >= sym.timeline.frame_count() {
             continue;
         }
-        emit_button_state(doc, &sym.timeline, state, flag_bit, dict, defs, &mut rec);
+        emit_button_state(doc, &sym.timeline, state, flag_bit, is_avm1, as2_files, dict, defs, report, &mut rec);
     }
     rec.u8(0); // end of button records
     let rec_bytes = rec.into_bytes();
@@ -1067,7 +1077,19 @@ fn emit_button(doc: &Document, sym: &Symbol, handlers: &[anicraft_avm1::ButtonHa
     id
 }
 
-fn emit_button_state(doc: &Document, tl: &Timeline, frame: u32, flag_bit: u8, dict: &mut Dict, defs: &mut Writer, w: &mut Writer) {
+#[allow(clippy::too_many_arguments)]
+fn emit_button_state(
+    doc: &Document,
+    tl: &Timeline,
+    frame: u32,
+    flag_bit: u8,
+    is_avm1: bool,
+    as2_files: &[(String, String)],
+    dict: &mut Dict,
+    defs: &mut Writer,
+    report: &mut ExportReport,
+    w: &mut Writer,
+) {
     let depths = assign_depths(tl);
     let mut placements: Vec<Placement> = Vec::new();
     for (idx, layer) in tl.layers.iter().enumerate() {
@@ -1077,8 +1099,7 @@ fn emit_button_state(doc: &Document, tl: &Timeline, frame: u32, flag_bit: u8, di
         if let Some((_, elements)) = evaluate_layer_elements(layer, frame) {
             for el in expand_groups(&elements).into_owned() {
                 let Some(depth) = depths.depth.get(&el.id).copied() else { continue };
-                if let ElementKind::Shape(s) = &el.kind {
-                    let char_id = emit_shape(doc, s, dict, defs);
+                if let Some(char_id) = emit_element_def(doc, &el, is_avm1, as2_files, dict, defs, report) {
                     placements.push(Placement {
                         depth,
                         character: char_id,
