@@ -279,6 +279,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anicraft-avm2"
+version = "0.3.0"
+dependencies = [
+ "anicraft-actions",
+]
+
+[[package]]
 name = "anicraft-cli"
 version = "0.3.0"
 dependencies = [
