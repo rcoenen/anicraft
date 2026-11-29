@@ -65,6 +65,8 @@ pub struct MediaItem {
     pub parent: ItemId,
     /// A sound's format byte and sample count (frames), when its tail decoded.
     pub sound: Option<(u8, u32)>,
+    /// Optional ActionScript linkage identifier (when exported for ActionScript).
+    pub linkage: Option<String>,
 }
 
 /// Bounded little-endian reads.
@@ -280,16 +282,23 @@ fn media_at(contents: &[u8], at: usize, declared: Option<MediaKind>) -> Option<(
     r.u32()?; // its import time
     let (parent, _) = r.identity()?;
     let name = Reader { d: contents, at: name_at }.string()?;
-    let mut item = MediaItem { kind: declared, stream, name: name.chars().take(256).collect(), id, parent, sound: None };
+    let mut item = MediaItem { kind: declared, stream, name: name.chars().take(256).collect(), id, parent, sound: None, linkage: None };
     let identity_end = r.at;
     // The common settings, then the class's own.
     let tail = (|| {
         r.u32()?;
         let _flags = r.u32()?; // 7 (or 0x107 when exported for ActionScript)
         r.u8()?;
-        for _ in 0..3 {
-            r.skip_string()?;
-        }
+        let id_str = r.string()?;
+        let class_str = r.string()?;
+        r.skip_string()?; // URL
+        let linkage = if !id_str.trim().is_empty() {
+            Some(id_str.trim().to_string())
+        } else if !class_str.trim().is_empty() {
+            Some(class_str.trim().to_string())
+        } else {
+            None
+        };
         r.u8()?;
         r.expect(2)?;
         for _ in 0..2 {
@@ -304,19 +313,20 @@ fn media_at(contents: &[u8], at: usize, declared: Option<MediaKind>) -> Option<(
         r.u8()?;
         let _marker = r.u32()?; // 0 in Flash 8, 1 in later versions
         match r.u8()? {
-            0x03 => Some((MediaKind::Bitmap, None)),
+            0x03 => Some((MediaKind::Bitmap, None, linkage)),
             0x0A => {
                 let format = r.u8()?;
                 r.u8()?;
-                Some((MediaKind::Sound, Some((format, r.u32()?))))
+                Some((MediaKind::Sound, Some((format, r.u32()?)), linkage))
             }
             _ => None,
         }
     })();
     match tail {
-        Some((kind, sound)) if declared.is_none_or(|d| d == kind) => {
+        Some((kind, sound, linkage)) if declared.is_none_or(|d| d == kind) => {
             item.kind = Some(kind);
             item.sound = sound;
+            item.linkage = linkage;
             Some((item, r.at))
         }
         _ => Some((item, identity_end)),

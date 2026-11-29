@@ -320,6 +320,15 @@ fn emit_avm1_exports(doc: &Document, as2_files: &[(String, String)], dict: &mut 
         };
         exports.push((char_id, linkage.class.clone()));
     }
+    for s in &doc.sounds {
+        let Some(linkage) = &s.linkage else { continue };
+        if linkage.is_empty() {
+            continue;
+        }
+        if let Ok(char_id) = sound_char(doc, s.id, dict, defs, report) {
+            exports.push((char_id, linkage.clone()));
+        }
+    }
     if exports.is_empty() {
         return;
     }

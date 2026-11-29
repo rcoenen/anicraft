@@ -359,6 +359,7 @@ fn media(file: &Compound, contents: &[u8], folders: &HashMap<ItemId, String>, do
                 match sound {
                     Ok(mut s) => {
                         s.id = SoundId(doc.alloc_id());
+                        s.linkage.clone_from(&item.linkage);
                         sounds.insert(item.id, s.id);
                         place_in_folder(doc, folders, Some(item.parent), DocItem::Sound(s.id));
                         doc.sounds.push(Arc::new(s));
