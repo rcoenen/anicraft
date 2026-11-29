@@ -27,6 +27,7 @@ const TAG_SET_BACKGROUND_COLOR: u16 = 9;
 const TAG_DO_ACTION: u16 = 12;
 const TAG_DEFINE_SOUND: u16 = 14;
 const TAG_START_SOUND: u16 = 15;
+const TAG_DEFINE_BUTTON_SOUND: u16 = 17;
 const TAG_SOUND_STREAM_BLOCK: u16 = 19;
 const TAG_REMOVE_OBJECT2: u16 = 28;
 const TAG_DEFINE_BUTTON2: u16 = 34;
@@ -1179,7 +1180,50 @@ fn emit_button(
         }
     }
     defs.bytes(&tag(TAG_DEFINE_BUTTON2, &w.into_bytes()));
+    emit_button_sounds(doc, &sym.timeline, id, dict, defs, report);
     id
+}
+
+/// Emit `DefineButtonSound` (tag 17) when any of the button's 4 state frames (Up=0, Over=1,
+/// Down=2, Hit=3) carries a frame sound.
+fn emit_button_sounds(
+    doc: &Document,
+    tl: &Timeline,
+    button_id: u16,
+    dict: &mut Dict,
+    defs: &mut Writer,
+    report: &mut ExportReport,
+) {
+    let mut slots: [Option<&anicraft_doc::FrameSound>; 4] = [None; 4];
+    for (idx, layer) in tl.layers.iter().enumerate() {
+        if layer_skipped(tl, idx) {
+            continue;
+        }
+        for k in &layer.keyframes {
+            if let Some(fs) = &k.sound
+                && (k.start as usize) < 4
+                && slots[k.start as usize].is_none()
+                && doc.sound(fs.sound).is_some()
+            {
+                slots[k.start as usize] = Some(fs);
+            }
+        }
+    }
+    if slots.iter().all(Option::is_none) {
+        return;
+    }
+    let mut bs = Writer::new();
+    bs.u16(button_id);
+    for slot in slots {
+        if let Some(fs) = slot
+            && let Ok(c) = sound_char(doc, fs.sound, dict, defs, report)
+        {
+            bs.bytes(&media::start_sound(c, fs.sync, fs.repeat, fs.looping));
+        } else {
+            bs.u16(0);
+        }
+    }
+    defs.bytes(&tag(TAG_DEFINE_BUTTON_SOUND, &bs.into_bytes()));
 }
 
 #[allow(clippy::too_many_arguments)]

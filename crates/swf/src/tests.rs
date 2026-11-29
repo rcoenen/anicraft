@@ -305,3 +305,46 @@ fn sibling_as2_class_emits_do_init_action_and_expands_includes() {
     let swf = parse(&out.swf).expect("parse");
     assert!(swf.tags.iter().any(|(c, _)| *c == 59), "DoInitAction tag 59 must be emitted for Hero.as");
 }
+
+#[test]
+fn button_state_sound_emits_define_button_sound_tag_17() {
+    let mut doc = make_doc();
+    let sid = anicraft_doc::SoundId(doc.alloc_id());
+    let wav = anicraft_audio::wav::encode(11_025, 1, &[0.0, 0.25, -0.25, 0.0], anicraft_audio::wav::Bits::Int16);
+    doc.sounds.push(Arc::new(anicraft_doc::Sound::from_data(sid, "blip.wav", wav).expect("wav")));
+
+    let btn_id = SymbolId(doc.alloc_id());
+    let mut btn_layer = Layer::new(LayerId(doc.alloc_id()), "States");
+    let mut over_kf = Keyframe::new(1, 1);
+    over_kf.sound = Some(anicraft_doc::FrameSound::new(sid));
+    btn_layer.keyframes.push(Arc::new(over_kf));
+    doc.library.push(Arc::new(Symbol {
+        id: btn_id,
+        name: "ClickBtn".into(),
+        kind: SymbolKind::Button,
+        linkage: None,
+        scale_grid: None,
+        scale_grid_kept: None,
+        timeline: Timeline { layers: vec![Arc::new(btn_layer)] },
+    }));
+
+    let el_id = ElementId(doc.alloc_id());
+    let tl = doc.timeline_mut(0);
+    let layer = Arc::make_mut(&mut tl.layers[0]);
+    let kf = Arc::make_mut(&mut layer.keyframes[0]);
+    kf.elements.push(Arc::new(Element {
+        id: el_id,
+        name: String::new(),
+        transform: GeomAffine::IDENTITY,
+        color: ColorEffect::None,
+        kind: ElementKind::Symbol { symbol: btn_id, loop_mode: LoopMode::Loop, first_frame: 0, blend: BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None },
+    }));
+
+    let data = export_doc(&doc, false);
+    let swf = parse(&data).expect("parse");
+    let bs = swf.tags.iter().find(|(c, _)| *c == 17).map(|(_, b)| b.as_slice()).expect("DefineButtonSound tag 17");
+    let sound0 = u16::from_le_bytes([bs[2], bs[3]]);
+    let sound1 = u16::from_le_bytes([bs[4], bs[5]]);
+    assert_eq!(sound0, 0, "Up state has no sound");
+    assert!(sound1 > 0, "Over state (slot 1) must reference the defined sound");
+}
