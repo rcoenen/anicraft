@@ -1176,8 +1176,7 @@ fn emit_button(
     if handlers.is_empty() {
         w.u16(0); // ActionOffset (no button actions)
         w.bytes(&rec_bytes);
-    } else {
-        let action_offset = (2 + rec_bytes.len()).min(u16::MAX as usize) as u16;
+    } else if let Ok(action_offset) = u16::try_from(2 + rec_bytes.len()) {
         w.u16(action_offset);
         w.bytes(&rec_bytes);
         for (i, h) in handlers.iter().enumerate() {
@@ -1187,6 +1186,10 @@ fn emit_button(
             w.u16(h.cond_flags);
             w.bytes(&h.actions);
         }
+    } else {
+        report.notes.push("button records exceed SWF DefineButton2 ActionOffset limit; button actions omitted".into());
+        w.u16(0);
+        w.bytes(&rec_bytes);
     }
     defs.bytes(&tag(TAG_DEFINE_BUTTON2, &w.into_bytes()));
     emit_button_sounds(doc, &sym.timeline, id, dict, defs, report);
@@ -1568,8 +1571,9 @@ fn emit_frame_sounds(doc: &Document, tl: &Timeline, frame: u32, dict: &mut Dict,
                 if frame >= k.start && frame < k.end() {
                     emit_stream(doc, fs, sound, k, frame, dict, body, report)?;
                 }
-            } else if k.start == frame {
-                let c = sound_char(doc, fs.sound, dict, defs, report)?;
+            } else if k.start == frame
+                && let Ok(c) = sound_char(doc, fs.sound, dict, defs, report)
+            {
                 body.bytes(&tag(TAG_START_SOUND, &media::start_sound(c, fs.sync, fs.repeat, fs.looping)));
             }
         }
@@ -1581,8 +1585,6 @@ fn sound_char(doc: &Document, id: SoundId, dict: &mut Dict, defs: &mut Writer, r
     if let Some(&c) = dict.sounds.get(&id) {
         return Ok(c);
     }
-    let c = dict.alloc();
-    dict.sounds.insert(id, c);
     let prepared = match dict.prepared_sounds.get(&id) {
         Some(p) => p.clone(),
         None => {
@@ -1594,12 +1596,14 @@ fn sound_char(doc: &Document, id: SoundId, dict: &mut Dict, defs: &mut Writer, r
                     p
                 }
                 Err(e) => {
-                    report.notes.push(e);
-                    return Ok(c);
+                    report.notes.push(e.clone());
+                    return Err(e);
                 }
             }
         }
     };
+    let c = dict.alloc();
+    dict.sounds.insert(id, c);
     let body = media::define_sound(c, &prepared);
     defs.bytes(&tag(TAG_DEFINE_SOUND, &body));
     Ok(c)

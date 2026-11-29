@@ -27,8 +27,9 @@ pub(crate) fn blend_code(blend: BlendMode) -> Option<u8> {
 /// count and each filter). Adjust Color becomes a ColorMatrix filter.
 pub(crate) fn filter_list_body(filters: &[Filter]) -> Vec<u8> {
     let mut w = Writer::new();
-    w.u8(filters.len() as u8);
-    for f in filters {
+    let count = filters.len().min(u8::MAX as usize);
+    w.u8(count as u8);
+    for f in &filters[..count] {
         write_filter(&mut w, f);
     }
     w.into_bytes()
