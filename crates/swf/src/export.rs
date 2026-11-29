@@ -1249,13 +1249,22 @@ fn emit_button_state(
             for el in expand_groups(&elements).into_owned() {
                 let Some(depth) = depths.depth.get(&el.id).copied() else { continue };
                 if let Some(char_id) = emit_element_def(doc, &el, is_avm1, as2_files, dict, defs, report) {
+                    let (blend, filters) = match &el.kind {
+                        ElementKind::Symbol { blend, filters, .. } => {
+                            (*blend, filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect())
+                        }
+                        ElementKind::Text(t) => {
+                            (BlendMode::Normal, t.filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect())
+                        }
+                        _ => (BlendMode::Normal, Vec::new()),
+                    };
                     placements.push(Placement {
                         depth,
                         character: char_id,
                         matrix: twips_matrix(&el.transform),
                         color: el.color.transform(),
-                        blend: None,
-                        filters: Vec::new(),
+                        blend: blend_code(blend),
+                        filters,
                         clip: None,
                         name: String::new(),
                         ratio: None,
@@ -1269,9 +1278,11 @@ fn emit_button_state(
     placements.sort_by_key(|p| p.depth);
     for p in placements {
         let flag = 1u8 << flag_bit;
+        let has_blend = p.blend.is_some();
+        let has_filters = !p.filters.is_empty();
         w.bits(0, 2); // reserved
-        w.bit(false); // ButtonHasBlendMode
-        w.bit(false); // ButtonHasFilterList
+        w.bit(has_blend); // ButtonHasBlendMode
+        w.bit(has_filters); // ButtonHasFilterList
         w.bit(flag & 0b1000 != 0); // Hit
         w.bit(flag & 0b0100 != 0); // Down
         w.bit(flag & 0b0010 != 0); // Over
@@ -1280,6 +1291,12 @@ fn emit_button_state(
         w.u16(p.depth);
         w.matrix(&p.matrix);
         w.cxform_with_alpha(p.color.mul, p.color.add);
+        if has_filters {
+            w.bytes(&crate::effects::filter_list_body(&p.filters));
+        }
+        if let Some(b) = p.blend {
+            w.u8(b);
+        }
     }
 }
 
