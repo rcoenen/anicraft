@@ -45,6 +45,26 @@ in **Publish Settings**. In a narrow panel the tree sits above the code.
 What a button or movie clip does on events is in **Properties**, not in this panel (see
 [Events on a button or movie clip](#events-on-a-button-or-movie-clip)).
 
+### Code snippets
+
+**Window › Code Snippets** (or the **Code Snippets** button in the Actions panel) opens a small
+floating library of ready-made ActionScript 3.0. It is a tree of **ActionScript 3.0**, then its
+topics: **Timeline Navigation** (`stop();`, `play();`, going to a frame, the next and previous
+frame), **Actions** (a trace message, toggling an instance's visibility), **Events** (a click, a
+key press, code on every frame) and **Animation** (moving, fading and turning an instance on
+every frame). Every built-in is AniCraft's own and compiles in the ActionScript 3.0 subset the player runs.
+
+Pick a snippet and press **Insert**, or double-click it (Enter inserts too). Its code goes into
+the frame script at the caret, on lines of its own, as one undo step. A snippet that acts on an
+instance asks for the instance's name; a single named instance selected on the stage is offered.
+Names use letters, digits, `_` or `$` and don't start with a digit.
+
+The snippets of your own are below the built-ins, under the topic you give them. **Add Snippet…**
+writes one; **Edit…** changes the selected one (write `{{instance}}` in its code where an instance
+name goes); **Delete…** removes it after asking. **Import…** and **Export…** move them as a small
+JSON file, so they work across computers. Built-in snippets are read-only, and a snippet of yours
+keeps the name a built-in has out of use.
+
 ### Actions on a keyframe, without code
 
 1. Click the frame on the timeline. It needs a keyframe: press **F7** for a blank keyframe or

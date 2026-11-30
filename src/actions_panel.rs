@@ -175,6 +175,9 @@ fn editor_side(app: &mut App, ui: &mut egui::Ui) {
         // Graphics, buttons and guides never run frame scripts; a kept one is still shown.
         ui.label(text(Type::Caption, tr!("Frames here don't run (graphic and button timelines, guide layers); the script is kept with the document.")));
     }
+    if ui.button(tr!("Code Snippets")).named(tr!("Open the Code Snippets panel")).on_hover_text(tr!("Window › Code Snippets: insert a ready-made piece of code at the caret")).clicked() {
+        crate::snippets_panel::toggle(app);
+    }
     match holds(app, &t) {
         Holds::Script => script_view(app, ui, &t, source.as_ref()),
         kind => not_code(ui, &t, kind),

@@ -31,7 +31,7 @@ AniCraft is an independent, open-source project, and is not affiliated with or e
 
 | Area | Done (ours included) | Partial | Missing | Won't do |
 |---|---|---|---|---|
-| Workspace and panels | 23 | 5 | 4 | 2 |
+| Workspace and panels | 24 | 5 | 3 | 2 |
 | Tools | 20 | 7 | 6 | 1 |
 | Drawing model | 17 | 4 | 2 | 0 |
 | Colour | 8 | 1 | 2 | 2 |
@@ -52,13 +52,13 @@ AniCraft is an independent, open-source project, and is not affiliated with or e
 | Accessibility | 4 | 2 | 1 | 0 |
 | Preferences and shortcuts | 6 | 2 | 0 | 1 |
 | Automation | 4 | 2 | 1 | 1 |
-| **All** | **204** | **55** | **63** | **27** |
+| **All** | **205** | **55** | **62** | **27** |
 
 The counts are of the rows below, so they weigh a small feature like a large one. The backlog,
 not this table, says what matters most.
 
-**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 2 yes, 0 no (window 0, os 0, engine-gap 0), 0 partial, 347 unknown.**
-The **Headless** column at the end of each table says whether `anicraft-cli` and its MCP server (`anicraft-cli mcp`) can do the feature without the desktop window. An empty cell is `unknown`, the starting value. A row can be `yes` only when it cites a command id from the registry the CLI and the MCP server load (see the [command reference](guide/reference/commands.md)); no row is marked `yes` yet (a few rows already cite ids, such as `align.match_width`, and can be checked first), and `yes` is never written without one. A checked row that isn't reachable says `no (<reach>)` or `partial (<reach>)`, where the reach is `window` (needs the desktop window, a dialog or the pointer), `os` (needs an OS or online service the engine doesn't wrap) or `engine-gap` (could be a command, isn't one yet). A `partial` row's notes also say which part a headless client can do. Update the counts here when you mark rows.
+**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 3 yes, 0 no (window 0, os 0, engine-gap 0), 0 partial, 346 unknown.**
+The **Headless** column at the end of each table says whether `anicraft-cli` and its MCP server (`anicraft-cli mcp`) can do the feature without the desktop window. An empty cell is `unknown`, the starting value. A row can be `yes` only when it cites a command id from the registry the CLI and the MCP server load (see the [command reference](guide/reference/commands.md)), and `yes` is never written without one. A checked row that isn't reachable says `no (<reach>)` or `partial (<reach>)`, where the reach is `window` (needs the desktop window, a dialog or the pointer), `os` (needs an OS or online service the engine doesn't wrap) or `engine-gap` (could be a command, isn't one yet). A `partial` row's notes also say which part a headless client can do. Update the counts here when you mark rows.
 
 ## Workspace and panels
 
@@ -88,7 +88,7 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 | Frame Picker panel | **missing** | P-026 ([#452](https://github.com/storytold/anicraft/issues/452)). |
 | Motion Presets panel | **missing** | P-041. |
 | Components and Component Parameters panels | **won't do** | They hold a ready-made widget set for a retired runtime. Buttons, text fields and plug-ins cover the use; see Interactivity. |
-| Code Snippets panel | **missing** | P-051. The Actions panel's list of simple actions covers the commonest snippets. |
+| Code Snippets panel | **done** | A library of AniCraft's own ActionScript 3.0 snippets and yours, opened from Window › Code Snippets ([#732](https://github.com/storytold/anicraft/issues/732); [interactivity](guide/interactivity.md#code-snippets)). Built-in snippets are read-only and compile in the subset the player runs. | yes (`snippets.list`, `snippets.insert`, `snippets.save`, `snippets.delete`, `snippets.export`, `snippets.import`) |
 | Assets panel (stock and saved assets) | **partial** | Templates and the Library cover saved assets on this computer; the stock assets are a service (won't do). |
 | Cloud libraries panel | **won't do** | A proprietary service. |
 | Edit bar: scene and symbol path, zoom | **done** | |

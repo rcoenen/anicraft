@@ -517,6 +517,7 @@ pub struct App {
     pub brush_clock: f64,
     /// Window › Brush Library and the brush pickers (ADR 0068).
     pub brush_lib: crate::brush_panel::BrushLibraryView,
+    pub snippets: crate::snippets_panel::SnippetsView,
     /// A filter preset being named in Properties (ADR 0091).
     pub filter_naming: crate::panels::FilterNaming,
     pub brush_samples: Vec<(anicraft_engine::geom::Vec2, Option<f32>)>,
@@ -837,6 +838,7 @@ impl App {
         // Open Recent is the session's list, kept in the preferences (ADR 0059).
         session.recent = prefs.recent.clone();
         session.brushes = prefs.brushes.clone();
+        session.snippets = prefs.snippets.clone();
         session.filter_presets = prefs.filter_presets.clone();
         session.filter_presets.restore_hidden(&prefs.filter_presets_hidden);
         // Whether rulers, grid and guides show and snap carries over between sessions (ADR 0076).
@@ -918,6 +920,7 @@ impl App {
             paint_brush: crate::brushtool::BrushOptions::paint_brush(),
             brush_clock: 0.0,
             brush_lib: crate::brush_panel::BrushLibraryView::default(),
+            snippets: crate::snippets_panel::SnippetsView::default(),
             filter_naming: Default::default(),
             brush_samples: Vec::new(),
             ink: Vec::new(),
@@ -2665,6 +2668,11 @@ impl App {
                     self.tool = Tool::Select;
                 }
             }
+            Some("snippets") => {
+                // Window › Code Snippets (#732), with one snippet of the artist's own.
+                self.run("snippets.save", json!({"name": "Fade the hero in", "code": "hero.alpha = 0;", "topic": "Animation", "description": "Starts an instance transparent."})); // i18n-exempt: a sample snippet name a user would type
+                crate::snippets_panel::open(self);
+            }
             Some(which @ ("brushlibrary" | "brushcurve" | "paintbrush")) => {
                 // The brush library (ADR 0068): a page with a stroke of every built-in brush
                 // (pressure swelling in the middle), each named, and one of the user's own. The
@@ -3966,6 +3974,11 @@ impl App {
             self.show_plugins = true;
             return;
         }
+        if id == "snippets.list" {
+            // Window › Code Snippets (#732; headless, the command lists the tree).
+            crate::snippets_panel::open(self);
+            return;
+        }
         if id == "macro.list" {
             // Commands › Manage Saved Commands (ADR 0097; headless, the command lists them).
             crate::macros_ui::open_manage(self);
@@ -4119,6 +4132,9 @@ impl App {
             // A brush set (ADR 0068): your brushes as a small JSON file.
             "brush.preset_export" => Some((tr_noop!("Export your brushes (a brush set file)"), "path", "brushes.json".to_string())),
             "brush.preset_import" => Some((tr_noop!("Import brushes (a brush set file)"), "path", "brushes.json".to_string())),
+            // Code snippets (#732): yours as a small JSON file.
+            "snippets.export" => Some((tr_noop!("Export your code snippets (a snippet file)"), "path", "snippets.json".to_string())),
+            "snippets.import" => Some((tr_noop!("Import code snippets (a snippet file)"), "path", "snippets.json".to_string())),
             // Filter presets (ADR 0091): yours as a small JSON file.
             "filter.preset_export" => Some((tr_noop!("Export your filter presets (a preset file)"), "path", "filter-presets.json".to_string())),
             "filter.preset_import" => Some((tr_noop!("Import filter presets (a preset file)"), "path", "filter-presets.json".to_string())),
@@ -4130,7 +4146,7 @@ impl App {
             _ => None,
         };
         if let Some((title, key, text)) = prompt {
-            let is_file = matches!(key, "path" | "dir") && (id.starts_with("file.") || matches!(id, "layer.set_video" | "plugin.install" | "macro.run" | "macro.import" | "brush.preset_export" | "brush.preset_import" | "filter.preset_export" | "filter.preset_import" | "swatch.export" | "swatch.import" | "data.import_table"));
+            let is_file = matches!(key, "path" | "dir") && (id.starts_with("file.") || matches!(id, "layer.set_video" | "plugin.install" | "macro.run" | "macro.import" | "brush.preset_export" | "brush.preset_import" | "filter.preset_export" | "filter.preset_import" | "swatch.export" | "swatch.import" | "snippets.export" | "snippets.import" | "data.import_table"));
             if is_file && platform::WEB && platform::reads_file(id) {
                 // The browser's file picker (ADR 0036). The file arrives on a later frame
                 // (`open_picked`); a save or export asks for the download's name below.
@@ -5121,6 +5137,7 @@ impl App {
         crate::macros_ui::show(self, &ctx);
         crate::find_panel::show(self, &ctx);
         crate::brush_panel::show(self, &ctx);
+        crate::snippets_panel::show(self, &ctx);
         crate::publish_panel::show(self, &ctx);
         crate::video_import::window(self, &ctx);
         crate::test_movie::show(self, &ctx);
