@@ -54,6 +54,16 @@ pub fn open(app: &mut App) {
 /// The panel's contents, wherever it is: the tree beside the editor, or above it in a narrow
 /// panel (ADR 0087).
 pub fn panel(app: &mut App, ui: &mut egui::Ui) {
+    // When the Actions panel is in its own OS window, Cmd/Ctrl+F belongs to its inline find bar;
+    // consume it here before `dock_float::own_window`'s generic shortcut loop turns it into
+    // Edit › Find and Replace behind the panel (#728).
+    if ui.ctx().viewport_id() != egui::ViewportId::ROOT && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        if app.script_bar.open {
+            app.script_bar.focus_find = true;
+        } else {
+            crate::script_find_bar::open(app);
+        }
+    }
     let height = ui.available_height();
     if ui.available_width() >= NAVIGATOR_BESIDE {
         // A scroll area around the panel would leave the code no height to fill, so each side
