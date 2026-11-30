@@ -3992,6 +3992,11 @@ impl App {
             crate::script_find_bar::open(self);
             return;
         }
+        if id == "script.goto_line" {
+            // Edit › Go to Line: its dialog (headless, the command says where the line starts).
+            crate::script_goto_line::open(self);
+            return;
+        }
         if id == "publish.settings_get" {
             // File › Publish Settings (Ctrl+Shift+F12): its window (headless, the command
             // returns the settings).
@@ -5179,6 +5184,7 @@ impl App {
         crate::macros_ui::show(self, &ctx);
         crate::find_panel::show(self, &ctx);
         crate::script_find::show(self, &ctx);
+        crate::script_goto_line::show(self, &ctx);
         crate::brush_panel::show(self, &ctx);
         crate::publish_panel::show(self, &ctx);
         crate::video_import::window(self, &ctx);

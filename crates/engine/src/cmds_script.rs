@@ -32,6 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("script.set_class", "Set Script Class", "", None, "{symbol?: id (default: the document), class: dotted class name (\"\" clears), base?: the class it extends} sets a symbol's linkage class, or the document class; kept as text, not run", true, set_class),
         c("script.find", "Find in Scripts", "Edit", None, "{text: what to find (plain text, not a pattern), match_case?: bool (default false), whole_word?: bool (default false)} → {matches: [{scene | symbol, layer, frame (the keyframe's first frame, from 0), line, column (both from 1, in characters), line_text}], total} every match in every kept frame script, scenes then symbols; action lists and plug-in entries are not scripts", false, find),
         c("script.replace_all", "Replace in Scripts", "", None, "{text, replacement (plain text; empty removes the match; a $ is kept as written), match_case?, whole_word?} replaces every match in every kept frame script, as one undo step (asks first above 100 matches) → {replaced, scripts, skipped, notes}; a script that would pass 1 MiB is left unchanged and counted in skipped; a script left blank is cleared", true, replace_all),
+        c("script.goto_line", "Go to Line", "Edit", None, "{line: a 1-based line number, symbol?: id, layer?, frame?} → {line, column: 1, index (the line start's 0-based character offset), total_lines} where the caret goes for that line of the one kept frame script at that keyframe (default: the keyframe being edited); a line past the end clamps to the last line and a line below 1 to the first; an empty script is line 1, character 0; changes nothing", false, goto_line),
         c("script.find_in", "Find in Script", "Edit", None, "{text, match_case?: bool (default false), whole_word?: bool (default false), regex?: bool (default false; a pattern, run in linear time and size-limited), symbol?: id, layer?, frame?} → {matches: [{start, end (characters, from 0), line, column (from 1)}], total, truncated} every match in the one kept frame script at that keyframe (default: the keyframe being edited); changes nothing", false, find_in),
         c("script.find_next", "Find Next in Script", "", None, "{the script.find_in query, at?: the current match's character start (leave it out for the first)} → {index, start, end, line, column, total, wrapped} the match after `at`, wrapping round to the first; `index` is null when there is no match", false, find_next),
         c("script.find_prev", "Find Previous in Script", "", None, "{the script.find_in query, at?: the current match's character start (leave it out for the last)} → {index, start, end, line, column, total, wrapped} the match before `at`, wrapping round to the last; `index` is null when there is no match", false, find_prev),
@@ -425,6 +426,30 @@ fn matches_in(re: &regex::Regex, text: &str) -> (Vec<Found>, bool) {
 /// The script kept on the keyframe `p` names, or `""` when it keeps none.
 fn kept_text(k: &anicraft_doc::Keyframe) -> &str {
     k.script.as_ref().and_then(FrameScript::source).map_or("", |src| src.text.as_str())
+}
+
+/// The 0-based character offset where 1-based `line` starts (lines split at `\n`). `line` is
+/// already within the script; an empty script has one line starting at 0.
+fn line_start(text: &str, line: u64) -> usize {
+    let mut at = 0usize;
+    for (i, part) in text.split('\n').enumerate() {
+        if i as u64 + 1 >= line {
+            break;
+        }
+        at += part.chars().count() + 1;
+    }
+    at
+}
+
+/// `script.goto_line`: where the caret goes for a line in one kept script. A line past the end
+/// clamps to the last and one below 1 to the first, so an editor never has to guess.
+fn goto_line(s: &mut Session, p: &Value) -> Result<Value> {
+    let want = opt_u64(p, "line")?.ok_or_else(|| EngineError::Param("param 'line' is required (a 1-based line number)".into()))?;
+    let (_, k) = keyframe_in(s, p, Scope::Keeps)?;
+    let text = kept_text(k);
+    let total_lines = text.split('\n').count().max(1) as u64;
+    let line = want.clamp(1, total_lines);
+    Ok(json!({"line": line, "column": 1, "index": line_start(text, line), "total_lines": total_lines}))
 }
 
 fn find_in(s: &mut Session, p: &Value) -> Result<Value> {

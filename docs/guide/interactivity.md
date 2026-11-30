@@ -149,7 +149,9 @@ window, it floats inside the editor and says why.
 Animate documents often carry ActionScript on their frames, and you can write your own. Select
 a keyframe and type in the Actions panel: an empty keyframe shows the editor, and the first line
 you type keeps the script. The editor has line numbers and colours the code, and edits live; a
-burst of typing undoes in one step. Under it, **Line 3 of 20, Col 7** says where the caret is.
+burst of typing undoes in one step. Under it, **Line 3 of 20, Col 7** says where the caret is,
+counting a tab as one column; it follows every keystroke and caret move, and is empty when the
+panel shows no code (an action list, a plug-in entry, or no keyframe).
 The document's script language is shown and changed in Properties, not here.
 
 Beside the editor, the **Scripts** tree lists every keyframe in the document that holds a script,
@@ -182,6 +184,17 @@ function onPlay(e:MouseEvent):void {
 Above the code, the panel says either **Runs in Test Movie and the HTML canvas export**, or
 **Doesn't run** with each problem, its line and its column. Click a problem to put the cursor
 there; lines with problems are marked by their numbers.
+
+### Go to a line
+
+**Edit › Go to Line** opens a small dialog with the caret's line already in its field. Type
+another line number and press **Return** or **OK**: the caret goes to the start of that line
+(column 1), the code scrolls to it if it was out of view, and the keyboard returns to the editor.
+A number past the end goes to the last line and one below 1 to the first. **Escape** or
+**Cancel** closes the dialog and leaves the caret where it was. When a command moves the caret,
+the status bar's live region says where it went, such as **Line 12, column 1**; clicking a
+problem does the same. Headless, `script.goto_line` answers the same question for one frame
+script: `{line}` gives its 1-based line number and where that line starts in characters.
 
 ### Finding and replacing in the open script
 

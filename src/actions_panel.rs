@@ -25,7 +25,7 @@ use anicraft_engine::doc::{Document, ElementKind, LayerId, LayerKind, SymbolId, 
 use serde_json::{Value, json};
 
 /// What the panel remembers (view state, not saved).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     /// The keyframe whose action list is open while it holds no actions yet: an empty list is
     /// no list in the document, so the choice lives here until the first action is added.
@@ -33,6 +33,19 @@ pub struct State {
     /// Whether the keyboard was in this panel last frame, so Cmd/Ctrl+F finds in the script
     /// here and in the whole document elsewhere (#728).
     pub focused: bool,
+    /// The caret's 1-based line and column and the script's line count while the code is shown
+    /// (#724); `None` on an action list, a plug-in entry or when no keyframe is shown, which is
+    /// why the readout under the editor is empty then.
+    pub caret: Option<(u32, u32, u32)>,
+    /// The text the editor shows, for moving the caret to a line (#724).
+    pub shown: String,
+    /// The line the editor should scroll to on its next draw (#724).
+    pub scroll_to: Option<u32>,
+    /// Frames on which to put the keyboard back in the code after a dialog closed (#724),
+    /// because the modal layer takes a frame to go before focus can move below it.
+    pub focus_editor: u8,
+    /// Edit › Go to Line's dialog (#724).
+    pub goto: crate::script_goto_line::State,
 }
 
 /// A keyframe: its timeline (a symbol's, or the scene's), layer and first frame.
@@ -173,6 +186,9 @@ fn is_kept(k: &anicraft_engine::doc::Keyframe) -> bool {
 fn editor_side(app: &mut App, ui: &mut egui::Ui) {
     // Where Enter in the tree and Alt+F9 move the keyboard: set again when the code is drawn.
     app.script_nav.editor = None;
+    // The readout is drawn only under the code, so it is empty on an action list, a plug-in
+    // entry, or when no keyframe is shown (#724).
+    app.actions.caret = None;
     let doc = app.s.doc.clone();
     let Some(t) = frame_target(app, ui, &doc) else { return };
     let source = t.script.as_ref().and_then(FrameScript::source).cloned();
@@ -225,7 +241,7 @@ fn not_code(ui: &mut egui::Ui, t: &FrameTarget, kind: Holds) {
 }
 
 /// The character index of a 1-based line and column in `text` (lines split at `\n`).
-fn char_index(text: &str, line: u32, column: u32) -> usize {
+pub(crate) fn char_index(text: &str, line: u32, column: u32) -> usize {
     let mut index = 0;
     for (i, l) in text.split('\n').enumerate() {
         if i + 1 == line as usize {
@@ -254,48 +270,54 @@ pub(crate) fn caret_position(text: &str, at: usize) -> (u32, u32, u32) {
 
 /// Under the editor: whether the script runs (ADR 0013 tiers 2 and 2.5), what in it is
 /// ignored, and each problem that keeps it from running, where it is (`links`: names it takes
-/// from other frames that its timeline doesn't have). Clicking a problem puts the cursor there.
-fn script_status(ui: &mut egui::Ui, src: &SourceScript, links: &[anicraft_engine::doc::actions::as3::Problem], text_shown: &str, editor: egui::Id, why: &str) {
-    let row = |ui: &mut egui::Ui, p: &anicraft_engine::doc::actions::as3::Problem, color: egui::Color32| {
-        // The engine marks code with backticks (for the CLI and agents); here it reads plainly.
-        let message = p.message.replace('`', "");
-        let label = match p.pos() {
-            Some(at) => tr!("Line {line}, column {column}: {message}", line = at.line, column = at.column, message = message.as_str()),
-            None => message,
+/// from other frames that its timeline doesn't have). Clicking a problem puts the cursor there
+/// and returns its line and column, so the caller can announce the new caret position (#724).
+fn script_status(ui: &mut egui::Ui, src: &SourceScript, links: &[anicraft_engine::doc::actions::as3::Problem], text_shown: &str, editor: egui::Id, why: &str) -> Option<(u32, u32)> {
+    let mut jumped = None;
+    {
+        let mut row = |ui: &mut egui::Ui, p: &anicraft_engine::doc::actions::as3::Problem, color: egui::Color32| {
+            // The engine marks code with backticks (for the CLI and agents); here it reads plainly.
+            let message = p.message.replace('`', "");
+            let label = match p.pos() {
+                Some(at) => tr!("Line {line}, column {column}: {message}", line = at.line, column = at.column, message = message.as_str()),
+                None => message,
+            };
+            let r = ui.add(egui::Label::new(text(Type::Caption, label).color(color)).sense(egui::Sense::click()).wrap());
+            if let Some(at) = p.pos()
+                && r.on_hover_text(tr!("Show this line in the script")).clicked()
+            {
+                let i = char_index(text_shown, at.line, at.column);
+                if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), editor) {
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(i))));
+                    st.store(ui.ctx(), editor);
+                }
+                ui.ctx().memory_mut(|m| m.request_focus(editor));
+                jumped = Some((at.line, at.column));
+            }
         };
-        let r = ui.add(egui::Label::new(text(Type::Caption, label).color(color)).sense(egui::Sense::click()).wrap());
-        if let Some(at) = p.pos()
-            && r.on_hover_text(tr!("Show this line in the script")).clicked()
-        {
-            let i = char_index(text_shown, at.line, at.column);
-            if let Some(mut st) = egui::text_edit::TextEditState::load(ui.ctx(), editor) {
-                st.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(i))));
-                st.store(ui.ctx(), editor);
+        let problems = match src.compiled() {
+            Ok(c) if links.is_empty() => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(text(Type::Body, tr!("Runs in Test Movie and the HTML canvas export")).color(T.ok)).on_hover_text(why);
+                    ui.label(text(Type::Data, trn!("{n} step", "{n} steps", c.steps)).color(T.text_dim));
+                });
+                for n in &c.notes {
+                    row(ui, n, T.text_dim);
+                }
+                return jumped;
             }
-            ui.ctx().memory_mut(|m| m.request_focus(editor));
-        }
-    };
-    let problems = match src.compiled() {
-        Ok(c) if links.is_empty() => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(text(Type::Body, tr!("Runs in Test Movie and the HTML canvas export")).color(T.ok)).on_hover_text(why);
-                ui.label(text(Type::Data, trn!("{n} step", "{n} steps", c.steps)).color(T.text_dim));
-            });
-            for n in &c.notes {
-                row(ui, n, T.text_dim);
+            Ok(_) => links,
+            Err(problems) => problems.as_slice(),
+        };
+        ui.label(text(Type::Body, trn!("Doesn't run: {n} problem", "Doesn't run: {n} problems", problems.len())).color(T.error)).on_hover_text(why);
+        // A few rows tall, so the code stays in view however many there are.
+        egui::ScrollArea::vertical().id_salt("act_script_problems").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
+            for p in problems {
+                row(ui, p, T.error);
             }
-            return;
-        }
-        Ok(_) => links,
-        Err(problems) => problems.as_slice(),
-    };
-    ui.label(text(Type::Body, trn!("Doesn't run: {n} problem", "Doesn't run: {n} problems", problems.len())).color(T.error)).on_hover_text(why);
-    // A few rows tall, so the code stays in view however many there are.
-    egui::ScrollArea::vertical().id_salt("act_script_problems").max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
-        for p in problems {
-            row(ui, p, T.error);
-        }
-    });
+        });
+    }
+    jumped
 }
 
 /// What it means for a script to run, as the status's hover text says it.
@@ -316,6 +338,12 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
     let mut edited = shown.clone();
     let editor_id = ui.make_persistent_id("act_script_editor");
     app.script_nav.editor = Some(editor_id);
+    // A dialog that just closed asked for the keyboard back here (#724). The modal layer is
+    // still the top one for a frame after it goes, so try more than once.
+    if app.actions.focus_editor > 0 {
+        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+        app.actions.focus_editor -= 1;
+    }
     // Names it takes from other frames of its timeline that aren't there (ADR 0052).
     let links = match src.map(|s| s.compiled()) {
         Some(Ok(c)) if t.runs => {
@@ -330,22 +358,34 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
         _ => links.iter().map(|p| p.line).collect(),
     };
     // Whether it runs, and what keeps it from running, above the code.
-    if let Some(s) = src {
-        script_status(ui, s, &links, &shown, editor_id, runs_when(s));
+    let jumped = if let Some(s) = src {
+        script_status(ui, s, &links, &shown, editor_id, runs_when(s))
+    } else {
+        None
+    };
+    if let Some((line, column)) = jumped {
+        // A command moved the caret: say where it is, through the status bar's live region (#724).
+        app.status_ok(tr!("Line {line}, column {column}", line = line, column = column));
+        app.actions.scroll_to = Some(line);
     }
     // Find and replace in this script, above the code (#728). A replace changes `edited` too,
     // so the code drawn below shows the document as it now is.
     let raw = src.map(|s| s.text.as_str()).unwrap_or("");
     crate::script_find_bar::show(app, ui, &t.base, editor_id, raw, &mut edited);
     let (marks, current) = app.script_bar.marks(&edited);
-    // The code takes the height left, less the readout under it.
+    // The code takes the height left, less the readout under it. A command that moved the caret
+    // asks for its line to be scrolled into view (#724).
     let room = ui.available_height();
     let width = ui.available_width();
-    let mut editor = |ui: &mut egui::Ui| CodeEditor::new(editor_id, &mut edited).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).marks(&marks, current).rows(12).show(ui).changed();
+    let scroll_to = app.actions.scroll_to.take();
+    let mut editor = |ui: &mut egui::Ui| CodeEditor::new(editor_id, &mut edited).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).marks(&marks, current).scroll_to(scroll_to).rows(12).show(ui).changed();
     let changed = if room.is_finite() { ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui)).inner } else { editor(ui) };
     // The caret, where egui keeps it for this editor.
     let at = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).and_then(|st| st.cursor.char_range()).map_or(0, |r| r.primary.index.into());
     let (line, column, total) = caret_position(&edited, at);
+    // Kept for the next frame's commands (Go to Line pre-fills with it) and for the readout.
+    app.actions.caret = Some((line, column, total));
+    app.actions.shown = edited.clone();
     ui.label(text(Type::Data, tr!("Line {line} of {total}, Col {col}", line = line, total = total, col = column)).color(T.text_dim));
     if changed && edited != shown {
         let mut p = t.base.clone();

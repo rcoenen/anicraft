@@ -103,6 +103,8 @@ fn the_caret_readout_counts_lines_and_columns() {
     assert!(end.0 == end.2 && end.1 > 1, "at the end it is on the last line, after its text: {end:?}");
     let multibyte = crate::actions_panel::caret_position("é€\nx", 2);
     assert_eq!((multibyte.0, multibyte.1), (1, 3), "columns count characters, not bytes");
+    let tabbed = crate::actions_panel::caret_position("\ta", 1);
+    assert_eq!(tabbed.1, 2, "a tab is one column");
 }
 
 #[test]
@@ -204,6 +206,107 @@ fn the_tree_lists_scripts_action_lists_and_plug_in_entries_but_not_empty_keyfram
     assert!(now.contains(&Holds::Actions) && now.contains(&Holds::Plugin));
     script(&mut s, None, top, 62, "play();");
     assert_eq!(held(&s).len(), before.len() + 3);
+}
+
+// ----- line and column readout, and Go to Line (#724) -----------------------------------------
+
+/// A script of four lines on the top layer's first keyframe.
+fn four_lines() -> Session {
+    let mut s = Session::new(sample::interactive());
+    s.execute("scene.select", &json!({"scene": 0})).unwrap();
+    let top = s.doc.timeline(0).layers[0].id.0;
+    script(&mut s, None, top, 0, "one\ntwo\nthree\nfour");
+    s
+}
+
+/// The dialog's line field, as a screen reader meets it.
+fn line_field(ui: &Ui) -> NodeId {
+    ui.nodes.iter().find(|(_, n)| n.label() == Some("Line number")).map(|(id, _)| *id).unwrap_or_else(|| panic!("no line field: {:?}", ui.texts()))
+}
+
+#[test]
+fn the_readout_is_empty_when_no_code_is_shown() {
+    let (mut ui, _) = on_a_script();
+    assert!(ui.has("Line 1 of 1, Col 1"), "the readout is under the code: {:?}", ui.texts());
+    runs(&mut ui, "Action list");
+    assert!(ui.editor().is_none(), "the action list takes the code's place");
+    assert!(ui.app.actions.caret.is_none(), "nothing to read out");
+    assert!(!ui.texts().iter().any(|t| t.contains(", Col ")), "the readout is gone: {:?}", ui.texts());
+}
+
+#[test]
+fn go_to_line_opens_with_the_caret_line_and_moves_the_caret_to_its_start() {
+    let mut ui = open_panel(four_lines());
+    assert!(ui.has("Line 1 of 4, Col 1"), "{:?}", ui.texts());
+    ui.app.invoke("script.goto_line");
+    ui.settle();
+    assert!(ui.has("Go to Line"), "the dialog is up: {:?}", ui.texts());
+    assert_eq!(ui.nodes[&line_field(&ui)].value(), Some("1"), "the field holds the current line");
+    // Type the line: the field opened with its text selected.
+    ui.frame(vec![Event::Text("3".into())]);
+    ui.settle();
+    ui.click("OK");
+    assert_eq!(ui.app.actions.caret, Some((3, 1, 4)), "the caret went to line 3, column 1");
+    assert_eq!(ui.focused_label().as_deref(), Some("Frame script"), "the keyboard is back in the code");
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Line 3, column 1"), "the move is announced: {:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
+    // Opening again pre-fills with where the caret now is.
+    ui.app.invoke("script.goto_line");
+    ui.settle();
+    assert_eq!(ui.nodes[&line_field(&ui)].value(), Some("3"));
+    // Return in the field confirms too.
+    ui.frame(vec![Event::Text("2".into())]);
+    ui.settle();
+    ui.press(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(ui.app.actions.caret.map(|(l, c, _)| (l, c)), Some((2, 1)));
+}
+
+#[test]
+fn escape_and_cancel_close_go_to_line_without_moving_the_caret() {
+    let mut ui = open_panel(four_lines());
+    // First go somewhere so Cancel has somewhere to leave alone.
+    ui.app.invoke("script.goto_line");
+    ui.settle();
+    ui.frame(vec![Event::Text("3".into())]);
+    ui.settle();
+    ui.click("OK");
+    let after = ui.app.actions.caret;
+    assert_eq!(after.map(|(l, _, _)| l), Some(3));
+    // Escape.
+    ui.app.invoke("script.goto_line");
+    ui.settle();
+    ui.press(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(!ui.has("Go to Line"), "the dialog is gone: {:?}", ui.texts());
+    assert_eq!(ui.app.actions.caret, after, "the caret did not move");
+    assert_eq!(ui.focused_label().as_deref(), Some("Frame script"), "the keyboard is back in the code");
+    // Cancel, after typing another line.
+    ui.app.invoke("script.goto_line");
+    ui.settle();
+    ui.frame(vec![Event::Text("1".into())]);
+    ui.settle();
+    ui.click("Cancel");
+    assert!(!ui.has("Go to Line"));
+    assert_eq!(ui.app.actions.caret, after, "Cancel leaves the caret too");
+    assert_eq!(ui.focused_label().as_deref(), Some("Frame script"));
+}
+
+#[test]
+fn a_problem_moves_the_caret_and_announces_where_it_went() {
+    let mut s = Session::new(sample::interactive());
+    s.execute("scene.select", &json!({"scene": 0})).unwrap();
+    let top = s.doc.timeline(0).layers[0].id.0;
+    script(&mut s, None, top, 0, "stop();\nswitch (x) {}");
+    let mut ui = open_panel(s);
+    let problem = ui
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            (n.label().is_some_and(|l| l.starts_with("Line 2, column")) || n.value().is_some_and(|v| v.starts_with("Line 2, column"))) && n.supports_action(Action::Click)
+        })
+        .map(|(id, _)| *id)
+        .unwrap_or_else(|| panic!("no problem row: {:?}", ui.texts()));
+    ui.act(problem, Action::Click);
+    assert_eq!(ui.app.actions.caret.map(|(l, c, _)| (l, c)), Some((2, 1)), "the caret is on the problem");
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Line 2, column 1"), "and it is announced: {:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
 }
 
 // ----- instance events, in Properties -------------------------------------------------------

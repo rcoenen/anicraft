@@ -770,3 +770,53 @@ fn replace_all_skips_a_script_that_would_pass_the_size_limit_and_asks_past_the_t
     assert!(c.message.contains(&(ask + 1).to_string()), "{}", c.message);
 }
 
+// ----- go to a line (#724) --------------------------------------------------------------------
+
+/// Where `script.goto_line` puts the caret at `line`: its line, its character offset and the
+/// script's line count.
+fn goto(s: &mut Session, line: u64) -> (u64, u64, u64) {
+    let v = s.execute("script.goto_line", &json!({"line": line})).unwrap();
+    (v["line"].as_u64().unwrap(), v["index"].as_u64().unwrap(), v["total_lines"].as_u64().unwrap())
+}
+
+#[test]
+fn goto_line_reports_the_start_of_a_line_and_clamps_out_of_range() {
+    let cmds = crate::commands();
+    let spec = cmds.iter().find(|c| c.id == "script.goto_line").expect("the command");
+    assert_eq!((spec.label, spec.menu, spec.mutates), ("Go to Line", "Edit", false));
+    assert!(crate::cmds_plugin::plugin_may_call("script.goto_line").is_ok(), "a plug-in may read where a line starts");
+
+    let mut s = Session::new(sample::interactive());
+    let layer = s.doc.timeline(0).layers[0].id.0;
+    s.execute("script.set", &json!({"layer": layer, "frame": 0, "text": "a\nbb\nccc"})).unwrap();
+    let steps = s.history().undo_len();
+    // Line 1 starts at character 0, line 2 after "a\n" (2), line 3 after "bb\n" (5).
+    assert_eq!(goto(&mut s, 1), (1, 0, 3));
+    assert_eq!(goto(&mut s, 2), (2, 2, 3));
+    assert_eq!(goto(&mut s, 3), (3, 5, 3));
+    // A line below the first clamps to the first; past the last to the last.
+    assert_eq!(goto(&mut s, 0), (1, 0, 3));
+    assert_eq!(goto(&mut s, 99), (3, 5, 3));
+    assert_eq!(goto(&mut s, u64::MAX), (3, 5, 3), "a huge line number clamps too, without a panic");
+    assert_eq!(s.history().undo_len(), steps, "going to a line changes nothing");
+
+    // A file's CR LF still starts line 2 after the two characters the pair takes up.
+    s.execute("script.set", &json!({"layer": layer, "frame": 0, "text": "a\r\nb\r\nc"})).unwrap();
+    assert_eq!(goto(&mut s, 2), (2, 3, 3));
+    assert_eq!(goto(&mut s, 3), (3, 6, 3));
+
+    // Offsets count characters, not bytes: é and € are one each.
+    s.execute("script.set", &json!({"layer": layer, "frame": 0, "text": "é€\nβ"})).unwrap();
+    assert_eq!(goto(&mut s, 2), (2, 3, 2));
+
+    // A keyframe with no script is one empty line, not an error.
+    s.execute("timeline.goto", &json!({"frame": 5})).unwrap();
+    s.execute("timeline.insert_blank_keyframe", &json!({})).unwrap();
+    assert_eq!(s.execute("script.goto_line", &json!({"line": 4})).unwrap(), json!({"line": 1, "column": 1, "index": 0, "total_lines": 1}));
+
+    // A missing or non-numeric line is refused, not read as a panic or a guess.
+    assert!(s.execute("script.goto_line", &json!({})).is_err());
+    assert!(s.execute("script.goto_line", &json!({"line": -1})).is_err());
+    assert!(s.execute("script.goto_line", &json!({"line": "three"})).is_err());
+}
+

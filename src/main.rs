@@ -105,6 +105,7 @@ mod scale_grid;
 mod script_navigator;
 mod script_find;
 mod script_find_bar;
+mod script_goto_line;
 mod shape_envelope;
 mod shape_dialogs;
 mod sound;

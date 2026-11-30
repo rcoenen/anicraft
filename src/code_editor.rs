@@ -38,13 +38,22 @@ pub struct CodeEditor<'a> {
     rows: usize,
     marks: &'a [Mark],
     current: Option<usize>,
+    /// A 1-based line to bring into view after the code is drawn (Go to Line, a problem).
+    scroll_to: Option<u32>,
 }
 
 impl<'a> CodeEditor<'a> {
     /// An editor for `text`, with `id` kept for its cursor and selection (the same id lets a
     /// problem link move the caret there).
     pub fn new(id: egui::Id, text: &'a mut String) -> Self {
-        Self { id, text, name: String::new(), hint: String::new(), problems: None, rows: 12, marks: &[], current: None }
+        Self { id, text, name: String::new(), hint: String::new(), problems: None, rows: 12, marks: &[], current: None, scroll_to: None }
+    }
+
+    /// Scroll the editor so that 1-based `line` is in view, when a command moved the caret
+    /// there (Go to Line, or a problem in the status above the code).
+    pub fn scroll_to(mut self, line: Option<u32>) -> Self {
+        self.scroll_to = line;
+        self
     }
 
     /// The find bar's matches, highlighted behind the code, `current` of them set apart.
@@ -80,7 +89,7 @@ impl<'a> CodeEditor<'a> {
 
     /// Shows the editor and returns its response (`changed` when the text was edited).
     pub fn show(self, ui: &mut egui::Ui) -> egui::Response {
-        let Self { id, text, name, hint, problems, rows, marks, current } = self;
+        let Self { id, text, name, hint, problems, rows, marks, current, scroll_to } = self;
         let lines = text.split('\n').count().max(1);
         // The code fills the height left in the panel, so a bigger window shows more of it.
         // Inside a scroll area the height left is unbounded: then a fixed height, as before.
@@ -114,7 +123,14 @@ impl<'a> CodeEditor<'a> {
                         editor = editor.hint_text(hint);
                     }
                     let r = ui.add(editor);
+                    let rect = r.rect;
                     response = Some(if name.is_empty() { r } else { r.named(&name) });
+                    if let Some(line) = scroll_to {
+                        // Roughly where that line is: the editor's rows are one text row apart.
+                        let row_h = ui.fonts_mut(|f| f.row_height(&code));
+                        let top = rect.left_top() + egui::vec2(0.0, row_h * line.saturating_sub(1) as f32);
+                        ui.scroll_to_rect(egui::Rect::from_min_size(top, egui::vec2(0.0, row_h)), Some(egui::Align::Center));
+                    }
                 });
             });
         response.unwrap_or_else(|| ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover()))
