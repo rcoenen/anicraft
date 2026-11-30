@@ -183,6 +183,21 @@ Above the code, the panel says either **Runs in Test Movie and the HTML canvas e
 **Doesn't run** with each problem, its line and its column. Click a problem to put the cursor
 there; lines with problems are marked by their numbers.
 
+### Code hints
+
+As you type, hints open by themselves after `:` (the ActionScript 3.0 types: `int`, `String`,
+`MovieClip`, `Event`, and the rest, with the package each comes from) and after `.` (the members
+of what is before it: `stage.`, `MouseEvent.`, a variable declared with a type, or a named movie
+clip, button or text field on the timeline). **Ctrl+Space** asks for hints anywhere: the names
+the script declares (`var`, `const`, `function` and its parameters), the built-in globals
+(`trace`, `play`, `gotoAndPlay`, `stage`, `root`, …), classes, keywords, and the timeline's named
+instances. Keep typing to filter the list; **Up** and **Down** choose one, **Return** or **Tab**
+inserts the chosen name, and **Escape** closes the hints without changing anything. Nothing is
+inserted until you choose an item.
+
+Turn the automatic hints off in **Preferences › Scripts › Code hints**; Ctrl+Space still asks
+for them. The same completion is `script.code_hints` for the CLI and MCP.
+
 ### What runs
 
 * **Timeline control**: `stop()`, `play()`, `gotoAndPlay` and `gotoAndStop` by frame or label

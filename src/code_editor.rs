@@ -31,6 +31,13 @@ pub struct CodeEditor<'a> {
     rows: usize,
 }
 
+/// What showing an editor gives back: its response, and where the caret is on screen (for a
+/// popup that sits under it), when it has one.
+pub struct EditorOutput {
+    pub response: egui::Response,
+    pub cursor: Option<egui::Rect>,
+}
+
 impl<'a> CodeEditor<'a> {
     /// An editor for `text`, with `id` kept for its cursor and selection (the same id lets a
     /// problem link move the caret there).
@@ -62,8 +69,9 @@ impl<'a> CodeEditor<'a> {
         self
     }
 
-    /// Shows the editor and returns its response (`changed` when the text was edited).
-    pub fn show(self, ui: &mut egui::Ui) -> egui::Response {
+    /// Shows the editor and returns its response (`changed` when the text was edited) and
+    /// where the caret is, for a popup that sits under it.
+    pub fn show(self, ui: &mut egui::Ui) -> EditorOutput {
         let Self { id, text, name, hint, problems, rows } = self;
         let lines = text.split('\n').count().max(1);
         // The code fills the height left in the panel, so a bigger window shows more of it.
@@ -71,7 +79,7 @@ impl<'a> CodeEditor<'a> {
         let left = ui.available_height();
         let height = if left.is_finite() { left.max(MIN_HEIGHT) } else { UNBOUNDED_HEIGHT };
         let spans = spans_for(ui, id, text);
-        let mut response = None;
+        let mut shown = None;
         egui::ScrollArea::both()
             .id_salt(id.with("scroll"))
             .max_height(height)
@@ -97,11 +105,16 @@ impl<'a> CodeEditor<'a> {
                     if !hint.is_empty() {
                         editor = editor.hint_text(hint);
                     }
-                    let r = ui.add(editor);
-                    response = Some(if name.is_empty() { r } else { r.named(&name) });
+                    let output = editor.show(ui);
+                    let response = output.response.response.clone();
+                    let cursor = output.cursor_range.map(|range| output.galley.pos_from_cursor(range.primary).translate(output.galley_pos.to_vec2()));
+                    shown = Some((if name.is_empty() { response } else { response.named(&name) }, cursor));
                 });
             });
-        response.unwrap_or_else(|| ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover()))
+        shown.map_or_else(
+            || EditorOutput { response: ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover()), cursor: None },
+            |(response, cursor)| EditorOutput { response, cursor },
+        )
     }
 }
 

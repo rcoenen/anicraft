@@ -1,6 +1,6 @@
 # Command reference
 
-Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 416 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
+Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 417 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
 
 This page is generated from the command registry, so it always matches the version of AniCraft it came with.
 
@@ -122,6 +122,8 @@ This page is generated from the command registry, so it always matches the versi
   Parameters: `{} removes every guide from this scene (undoable)`
 - **Snap to Pixels** `view.snap_pixels` · View › Snapping
   Parameters: `{on?: bool} (default: toggle) points being drawn, dragged or moved go to whole stage pixels where nothing else snaps them`
+- **Code Hints** `script.code_hints` · **Ctrl+Space** (macOS **⌘Space**)
+  Parameters: ``{text?: the script (default: the current keyframe's), at: the caret as a character index, symbol?, layer?, frame?} what to offer at the caret: after `:` a type (kind `type`), after `.` a member (kind `member`), elsewhere a word (kind `identifier`); each item is {label, kind, detail} and replace_from..replace_to is the character range the choice replaces. Also offers what the script declares and the named instances of its timeline; changes nothing``
 
 ## Insert
 

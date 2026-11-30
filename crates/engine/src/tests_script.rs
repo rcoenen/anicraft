@@ -436,3 +436,55 @@ fn fields_embed_glyph_outlines_in_the_html_export() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+
+#[test]
+fn code_hints_offer_types_members_and_the_timelines_named_instances() {
+    let mut s = Session::new(sample::interactive());
+    let hints = |s: &mut Session, p: Value| s.execute("script.code_hints", &p).unwrap_or_else(|e| panic!("script.code_hints {p}: {e}"));
+    // A type after `:` has its package, and the range is the caret with nothing to replace yet.
+    let v = hints(&mut s, json!({"text": "var x:", "at": 6}));
+    assert_eq!((v["kind"].as_str(), v["replace_from"].as_u64(), v["replace_to"].as_u64()), (Some("type"), Some(6), Some(6)));
+    let items = v["items"].as_array().unwrap();
+    assert!(items.iter().any(|h| h["label"] == "MovieClip" && h["kind"] == "class" && h["detail"] == "flash.display"), "{v}");
+    assert!(items.iter().any(|h| h["label"] == "int" && h["detail"] == "top level"), "{v}");
+    // A named button and movie clip on the timeline are known by their type, and their members follow.
+    let v = hints(&mut s, json!({"text": "play_btn.", "at": 9}));
+    assert_eq!(v["kind"].as_str(), Some("member"));
+    let items = v["items"].as_array().unwrap();
+    assert!(items.iter().any(|h| h["label"] == "enabled" && h["kind"] == "property"), "{v}");
+    assert!(items.iter().any(|h| h["label"] == "upState" && h["detail"] == "DisplayObject"), "{v}");
+    let v = hints(&mut s, json!({"text": "spinner.", "at": 8}));
+    let items = v["items"].as_array().unwrap();
+    assert!(items.iter().any(|h| h["label"] == "currentFrame" && h["detail"] == "int"), "{v}");
+    assert!(items.iter().any(|h| h["label"] == "gotoAndPlay" && h["kind"] == "method"), "{v}");
+    // Without `text` it reads the current keyframe, and sees what the script declares.
+    let layer = s.doc.timeline(0).layers[0].id.0;
+    s.execute("script.set", &json!({"layer": layer, "frame": 0, "text": "var score:int = 0;\nstage."})).unwrap();
+    let v = hints(&mut s, json!({"layer": layer, "frame": 0, "at": 30}));
+    assert_eq!(v["kind"].as_str(), Some("member"), "{v}");
+    assert!(v["items"].as_array().unwrap().iter().any(|h| h["label"] == "mouseX"), "{v}");
+    let v = hints(&mut s, json!({"layer": layer, "frame": 0, "at": 18}));
+    assert_eq!(v["kind"].as_str(), Some("identifier"), "{v}");
+    assert!(v["items"].as_array().unwrap().iter().any(|h| h["label"] == "score" && h["kind"] == "variable"), "{v}");
+}
+
+#[test]
+fn code_hints_are_read_only_and_refuse_bad_params() {
+    let mut s = Session::new(sample::interactive());
+    let before = s.doc.clone();
+    let v = s.execute("script.code_hints", &json!({"text": "stage.", "at": 6})).unwrap();
+    assert_eq!(v["kind"].as_str(), Some("member"));
+    assert!(s.doc == before, "a read-only command changes nothing");
+    assert!(crate::cmds_plugin::plugin_may_call("script.code_hints").is_ok());
+    assert!(!crate::find_command("script.code_hints").expect("script.code_hints is registered").mutates);
+    for bad in [
+        json!({}),
+        json!({"text": "stage.", "at": "six"}),
+        json!({"text": 3, "at": 1}),
+        json!({"text": "x".repeat(anicraft_doc::actions::MAX_SOURCE_BYTES + 1), "at": 0}),
+        json!({"text": "x", "at": 0, "symbol": u64::MAX}),
+    ] {
+        assert!(s.execute("script.code_hints", &bad).is_err(), "accepted {bad}");
+    }
+    assert!(s.doc == before);
+}

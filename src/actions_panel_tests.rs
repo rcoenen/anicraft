@@ -9,7 +9,7 @@ use anicraft_engine::Session;
 use anicraft_engine::doc::actions::{ButtonEvent, FrameScript};
 use anicraft_engine::doc::{ElementKind, sample};
 use egui::accesskit::{Action, NodeId};
-use egui::Event;
+use egui::{Event, Key, Modifiers};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -37,6 +37,38 @@ impl Ui {
     fn held(&self, layer: u64, frame: u32) -> Option<FrameScript> {
         let l = self.app.s.timeline().layer(anicraft_engine::doc::LayerId(layer))?;
         l.keyframe_at(frame)?.script.clone()
+    }
+
+    /// Puts the keyboard in the script editor.
+    fn focus_editor(&mut self) {
+        let editor = self.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MultilineTextInput && n.label() == Some("Frame script")).map(|(id, _)| *id).expect("the script editor");
+        self.act(editor, Action::Focus);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.into())]);
+        self.settle();
+    }
+
+    /// Whether the code hints popup is up (its list box, with the name the screen reader says).
+    fn has_popup(&self) -> bool {
+        self.nodes.values().any(|n| n.role() == egui::accesskit::Role::ListBox && n.label() == Some("Code hints"))
+    }
+
+    /// Whether an item named `label` is offered (its accessible name starts with the name).
+    fn hint(&self, label: &str) -> Option<&egui::accesskit::Node> {
+        let prefix = format!("{label} — ");
+        self.nodes.values().find(|n| n.role() == egui::accesskit::Role::ListBoxOption && n.label().is_some_and(|l| l.starts_with(&prefix)))
+    }
+
+    /// A fresh keyframe with an empty script and the keyboard in the editor.
+    fn empty_editor(&mut self) -> u64 {
+        let top = self.app.s.timeline().layers[0].id.0;
+        self.app.run("script.set", json!({"layer": top, "frame": 0, "text": ""}));
+        self.settle();
+        self.focus_editor();
+        assert_eq!(self.editor().as_deref(), Some(""), "{:?}", self.texts());
+        top
     }
 }
 
@@ -274,3 +306,106 @@ fn an_input_texts_change_event_is_edited_in_properties() {
     assert_eq!(field(&ui), Some(0));
 }
 
+
+// ----- code hints (#726) ---------------------------------------------------------------------
+
+#[test]
+fn code_hints_open_after_a_stage_dot_and_filter_as_typing_goes_on() {
+    let (mut ui, _) = on_a_script();
+    ui.empty_editor();
+    ui.type_text("stage.");
+    assert!(ui.has_popup(), "a dot on the stage opens members: {:?}", ui.texts());
+    let list = ui.nodes.values().find(|n| n.role() == egui::accesskit::Role::ListBox && n.label() == Some("Code hints")).expect("the popup is a list box");
+    assert_eq!(list.label(), Some("Code hints"));
+    assert!(ui.hint("mouseX").is_some() && ui.hint("stageWidth").is_some(), "{:?}", ui.texts());
+    // The count is in a polite live region, so a screen reader says how many opened.
+    assert!(
+        ui.nodes.values().any(|n| n.live() == Some(egui::accesskit::Live::Polite) && n.value().is_some_and(|l| l.starts_with("Code hints · members · ") && l.contains("matches"))),
+        "no live count: {:?}",
+        ui.texts()
+    );
+    // Typing filters it live: what no longer matches goes; what does stays.
+    ui.type_text("mouse");
+    assert!(ui.has_popup());
+    assert!(ui.hint("mouseX").is_some() && ui.hint("mouseY").is_some(), "{:?}", ui.texts());
+    assert!(ui.hint("stageWidth").is_none(), "filtered out: {:?}", ui.texts());
+}
+
+#[test]
+fn up_and_down_choose_a_hint_and_return_inserts_it_as_one_undo_step() {
+    let (mut ui, _) = on_a_script();
+    ui.empty_editor();
+    ui.type_text("stage.mouse");
+    assert!(ui.hint("mouseX").is_some(), "{:?}", ui.texts());
+    assert!(ui.hint("mouseX").is_some_and(|n| n.is_selected() != Some(true)), "nothing is chosen until a key or a click");
+    ui.press(Key::ArrowDown, Modifiers::NONE);
+    assert!(ui.hint("mouseX").is_some_and(|n| n.is_selected() == Some(true)), "Down chooses the first item (popup {:?}): {:?}", ui.app.script_hints.open, ui.texts());
+    ui.press(Key::Enter, Modifiers::NONE);
+    assert!(!ui.has_popup(), "Return closes the popup after inserting");
+    assert_eq!(ui.editor().as_deref(), Some("stage.mouseX"), "{:?}", ui.texts());
+    ui.app.run("edit.undo", json!({}));
+    ui.settle();
+    assert_eq!(ui.editor().as_deref(), Some("stage.mouse"), "inserting is one undo step");
+}
+
+#[test]
+fn escape_and_return_without_a_choice_close_without_inserting() {
+    let (mut ui, _) = on_a_script();
+    ui.empty_editor();
+    ui.type_text("stage.");
+    assert!(ui.has_popup());
+    ui.press(Key::Escape, Modifiers::NONE);
+    assert!(!ui.has_popup(), "Escape closes it");
+    assert_eq!(ui.editor().as_deref(), Some("stage."), "and changes nothing");
+    // Ctrl+Space asks again; Return with nothing chosen only closes it (no newline, no insert).
+    ui.press(Key::Space, Modifiers::CTRL);
+    assert!(ui.has_popup(), "Ctrl+Space opens it by hand");
+    ui.press(Key::Enter, Modifiers::NONE);
+    assert!(!ui.has_popup());
+    assert_eq!(ui.editor().as_deref(), Some("stage."), "nothing was inserted or typed");
+}
+
+#[test]
+fn ctrl_space_offers_names_while_typing_and_filters_them() {
+    let (mut ui, _) = on_a_script();
+    ui.empty_editor();
+    ui.type_text("Mat");
+    assert!(!ui.has_popup(), "a name doesn't open hints by itself");
+    ui.press(Key::Space, Modifiers::CTRL);
+    assert!(ui.has_popup(), "{:?}", ui.texts());
+    assert!(ui.hint("Math").is_some() && ui.hint("Matrix").is_some(), "{:?}", ui.texts());
+    ui.press(Key::Escape, Modifiers::NONE);
+    assert!(!ui.has_popup());
+}
+
+#[test]
+fn the_scripts_own_names_and_the_timelines_instances_are_offered() {
+    let (mut ui, top) = on_a_script();
+    ui.empty_editor();
+    ui.type_text("var score:int = 0; ");
+    ui.press(Key::Space, Modifiers::CTRL);
+    assert!(ui.has_popup(), "{:?}", ui.texts());
+    assert!(ui.hint("score").is_some(), "a declared variable: {:?}", ui.texts());
+    assert!(ui.hint("play_btn").is_some(), "a named instance on the timeline: {:?}", ui.texts());
+    ui.press(Key::Escape, Modifiers::NONE);
+    assert!(matches!(ui.held(top, 0), Some(FrameScript::Source(s)) if s.text.contains("score")), "{:?}", ui.held(top, 0));
+}
+
+#[test]
+fn turning_code_hints_off_in_preferences_stops_them_opening_by_themselves() {
+    let (mut ui, _) = on_a_script();
+    ui.app.open_prefs();
+    ui.settle();
+    assert!(ui.has("Show code hints while typing"), "{:?}", ui.texts());
+    ui.click("Show code hints while typing");
+    assert!(!ui.app.prefs.code_hints, "the setting is off");
+    ui.press(Key::Escape, Modifiers::NONE);
+    ui.settle();
+    assert!(!ui.app.show_prefs, "Preferences closed");
+    ui.empty_editor();
+    ui.type_text("stage.");
+    assert!(!ui.has_popup(), "no popup opens by itself when the setting is off");
+    // Asking by hand still works: the setting is about opening by itself.
+    ui.press(Key::Space, Modifiers::CTRL);
+    assert!(ui.has_popup(), "Ctrl+Space still asks for hints");
+}

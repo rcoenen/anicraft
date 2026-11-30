@@ -633,6 +633,8 @@ pub struct App {
     pub actions: crate::actions_panel::State,
     /// The script navigator beside the script editor (#719).
     pub script_nav: crate::script_navigator::View,
+    /// The code hints popup in the script editor (#726).
+    pub script_hints: crate::actions_panel::Hints,
     /// Control › Test Movie: the movie playing in its own window.
     pub test_movie: Option<crate::test_movie::TestMovie>,
     /// Edit Envelope: a keyframe sound's volume per channel, in its own window (ADR 0039).
@@ -975,6 +977,7 @@ impl App {
             explorer: Default::default(),
             actions: crate::actions_panel::State::default(),
             script_nav: Default::default(),
+            script_hints: Default::default(),
             test_movie: None,
             envelope: None,
             ease: None,
@@ -3959,6 +3962,13 @@ impl App {
             // Control › Test Movie: the player in its own window (headless, the command plays
             // the movie and reports).
             crate::test_movie::open(self);
+            return;
+        }
+        if id == "script.code_hints" {
+            // View › Code Hints (Ctrl+Space): the popup over the script editor, at the caret
+            // (headless, the command answers for any text and caret).
+            crate::actions_panel::open(self);
+            self.script_hints.request = true;
             return;
         }
         if id == "plugin.list" {

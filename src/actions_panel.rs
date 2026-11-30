@@ -20,6 +20,7 @@ use crate::app::App;
 use crate::code_editor::CodeEditor;
 use crate::icons::Icon;
 use crate::theme::{FORM_LABEL_DOCK, T, Type, font, form_row, text, with_type};
+use anicraft_engine::doc::actions::as3::complete::{self, CompletionKind, Hint};
 use anicraft_engine::doc::actions::{Action, FrameRef, FrameScript, KINDS, Language, Property, Seg, SourceScript, Target};
 use anicraft_engine::doc::{Document, ElementKind, LayerId, LayerKind, SymbolId, SymbolKind, Timeline};
 use serde_json::{Value, json};
@@ -34,6 +35,31 @@ pub struct State {
 
 /// A keyframe: its timeline (a symbol's, or the scene's), layer and first frame.
 pub type KeyAt = (Option<SymbolId>, LayerId, u32);
+
+/// The code hints popup in the script editor (#726): open while a word is being completed, and
+/// a request from View › Code Hints or Ctrl+Space when the editor next draws.
+#[derive(Clone, Debug, Default)]
+pub struct Hints {
+    /// View › Code Hints or Ctrl+Space asked for the popup; the editor opens it at its caret.
+    pub request: bool,
+    pub open: Option<Popup>,
+}
+
+/// One open code hints popup: what it is completing, the items, and the chosen row (none until
+/// Up, Down or a click chooses one; nothing is inserted without a choice).
+#[derive(Clone, Debug)]
+pub struct Popup {
+    /// The keyframe the popup belongs to; another one closes it.
+    key: KeyAt,
+    kind: CompletionKind,
+    /// The first character the choice replaces.
+    from: usize,
+    items: Vec<Hint>,
+    /// The word last filtered by, so typing drops a stale choice.
+    word: String,
+    /// The chosen row in the filtered list.
+    selected: Option<usize>,
+}
 
 /// What a keyframe holds: the editor the panel shows for it, and what the tree says of a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +110,9 @@ const NARROW_EDITOR_H: f32 = 260.0;
 const UNBOUNDED_H: f32 = 360.0;
 /// Under the code: the line and column readout.
 const STATUS_H: f32 = 22.0;
+/// The code hints popup: its width and the height it scrolls past.
+const HINTS_W: f32 = 300.0;
+const HINTS_MAX_H: f32 = 220.0;
 
 /// The narrow panel: the tree (which folds away), then the editor side.
 fn stacked(app: &mut App, ui: &mut egui::Ui) {
@@ -328,20 +357,266 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
     if let Some(s) = src {
         script_status(ui, s, &links, &shown, editor_id, runs_when(s));
     }
+    // A popup on another keyframe is stale; a request from the menu or Ctrl+Space opens afresh.
+    if app.script_hints.open.as_ref().is_some_and(|p| p.key != t.at) {
+        app.script_hints.open = None;
+    }
+    let keys = hint_keys(ui, app.script_hints.open.is_some());
+    let manual = keys.manual || std::mem::take(&mut app.script_hints.request);
+    if manual {
+        app.script_hints.open = None;
+    }
     // The code takes the height left, less the readout under it.
     let room = ui.available_height();
     let width = ui.available_width();
-    let mut editor = |ui: &mut egui::Ui| CodeEditor::new(editor_id, &mut edited).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).rows(12).show(ui).changed();
-    let changed = if room.is_finite() { ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui)).inner } else { editor(ui) };
+    let mut editor = |ui: &mut egui::Ui| CodeEditor::new(editor_id, &mut edited).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).rows(12).show(ui);
+    let shown_editor = if room.is_finite() { ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui)).inner } else { editor(ui) };
+    let changed = shown_editor.response.changed();
     // The caret, where egui keeps it for this editor.
     let at = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).and_then(|st| st.cursor.char_range()).map_or(0, |r| r.primary.index.into());
     let (line, column, total) = caret_position(&edited, at);
     ui.label(text(Type::Data, tr!("Line {line} of {total}, Col {col}", line = line, total = total, col = column)).color(T.text_dim));
-    if changed && edited != shown {
+
+    // A popup already open follows the typing: filter it, move its choice, insert or close.
+    let mut accepted: Option<(usize, Hint)> = None;
+    let mut inserted = false;
+    let mut popup = app.script_hints.open.take();
+    if let Some(mut p) = popup.take() {
+        let total_chars = edited.chars().count();
+        let word = word_between(&edited, p.from, at);
+        let valid = p.key == t.at && at >= p.from && p.from <= total_chars && word.is_some();
+        if valid && !keys.dismiss {
+            let word = word.unwrap_or_default();
+            let items = complete::filter(&p.items, &word);
+            if p.word != word {
+                p.word = word.clone();
+                p.selected = None;
+            }
+            if keys.down {
+                p.selected = Some(match (p.selected, items.len()) {
+                    (_, 0) => 0,
+                    (None, _) => 0,
+                    (Some(i), n) => (i + 1) % n,
+                });
+            }
+            if keys.up {
+                p.selected = Some(match (p.selected, items.len()) {
+                    (_, 0) => 0,
+                    (None, n) => n.saturating_sub(1),
+                    (Some(i), n) => (i + n - 1) % n,
+                });
+            }
+            if p.selected.is_some_and(|i| i >= items.len()) {
+                p.selected = items.len().checked_sub(1);
+            }
+            if keys.accept {
+                // Return or Tab takes the chosen item; with nothing chosen it only closes.
+                accepted = p.selected.and_then(|i| items.get(i).cloned()).map(|hint| (p.from, hint));
+            } else if let Some(clicked) = draw_popup(ui, editor_id, shown_editor.cursor, &p, &word, &items) {
+                accepted = items.get(clicked).cloned().map(|hint| (p.from, hint));
+            } else {
+                popup = Some(p);
+            }
+        }
+        // Escape, a caret moved out of the word, another keyframe: the popup closes and changes
+        // nothing.
+    }
+    app.script_hints.open = popup;
+
+    if let Some((from, hint)) = accepted {
+        // The popup closed with the choice; the text it replaces runs to the end of the word.
+        let to = replace_end(&edited, at);
+        let new = splice(&edited, from, to, &hint.label);
+        // The typing burst is its own undo step; the insertion is the next one.
+        app.s.end_gesture();
+        let mut params = t.base.clone();
+        params["text"] = json!(new);
+        if app.run("script.set", params).is_some() {
+            inserted = true;
+            edited = new;
+            let after = from + hint.label.chars().count();
+            set_editor_caret(ui.ctx(), editor_id, after);
+        }
+    }
+
+    if !inserted && changed && edited != shown {
         let mut p = t.base.clone();
         p["text"] = json!(edited);
         run(app, true, tr_noop!("Edit script"), "script.set", p);
     }
+
+    // Ctrl+Space, View › Code Hints, or (when the setting is on) a just-typed `:` or `.` opens
+    // the popup at the start of the word being typed.
+    if !inserted {
+        let start = name_start(&edited, at);
+        if manual {
+            app.script_hints.open = open_at(app, t, &edited, start, None);
+            ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+        } else if app.prefs.code_hints && changed && app.script_hints.open.is_none() && let Some(kind) = complete::auto_trigger(&edited, at) {
+            app.script_hints.open = open_at(app, t, &edited, start, Some(kind));
+        }
+    }
+}
+
+/// The keys the popup takes while it is open, and the manual request (Ctrl+Space) either way.
+#[derive(Clone, Copy, Debug, Default)]
+struct Keys {
+    up: bool,
+    down: bool,
+    accept: bool,
+    dismiss: bool,
+    manual: bool,
+}
+
+fn hint_keys(ui: &egui::Ui, open: bool) -> Keys {
+    ui.input_mut(|i| {
+        let manual = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Space) || i.consume_key(egui::Modifiers::CTRL, egui::Key::Space);
+        if !open {
+            return Keys { manual, ..Default::default() };
+        }
+        Keys {
+            up: i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+            down: i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+            accept: i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || i.consume_key(egui::Modifiers::NONE, egui::Key::Tab),
+            dismiss: i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+            manual,
+        }
+    })
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The first character of the word that ends at `at`.
+fn name_start(text: &str, at: usize) -> usize {
+    let total = text.chars().count();
+    let mut start = at.min(total);
+    while start > 0 && text.chars().nth(start - 1).is_some_and(is_name_char) {
+        start -= 1;
+    }
+    start
+}
+
+/// The word being typed between `from` and the caret, when every character in it can be one.
+fn word_between(text: &str, from: usize, at: usize) -> Option<String> {
+    if at < from {
+        return None;
+    }
+    let word: String = text.chars().skip(from).take(at - from).collect();
+    word.chars().all(is_name_char).then_some(word)
+}
+
+/// One past the end of the word the caret is in (a caret moved back into a word replaces it all).
+fn replace_end(text: &str, at: usize) -> usize {
+    let total = text.chars().count();
+    let mut end = at.min(total);
+    while end < total && text.chars().nth(end).is_some_and(is_name_char) {
+        end += 1;
+    }
+    end
+}
+
+fn byte_at(text: &str, i: usize) -> usize {
+    text.char_indices().nth(i).map_or(text.len(), |(b, _)| b)
+}
+
+/// `text` with characters `from..to` replaced by `insert`.
+fn splice(text: &str, from: usize, to: usize, insert: &str) -> String {
+    let (a, b) = (byte_at(text, from), byte_at(text, to.max(from)));
+    let mut out = String::with_capacity(text.len() + insert.len());
+    out.push_str(text.get(..a).unwrap_or_default());
+    out.push_str(insert);
+    out.push_str(text.get(b..).unwrap_or_default());
+    out
+}
+
+fn set_editor_caret(ctx: &egui::Context, id: egui::Id, at: usize) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Asks the engine what to offer at `start` (the first character of the word being typed).
+/// `want` is the kind a just-typed `:` or `.` asked for; a manual request accepts any kind.
+fn open_at(app: &mut App, t: &FrameTarget, text: &str, start: usize, want: Option<CompletionKind>) -> Option<Popup> {
+    let mut p = t.base.clone();
+    p["text"] = json!(text);
+    p["at"] = json!(start);
+    let v = app.s.execute("script.code_hints", &p).ok()?;
+    let kind = serde_json::from_value::<CompletionKind>(v.get("kind")?.clone()).ok()?;
+    if want.is_some_and(|w| w != kind) {
+        return None;
+    }
+    let items = serde_json::from_value::<Vec<Hint>>(v.get("items")?.clone()).ok()?;
+    if items.is_empty() {
+        return None;
+    }
+    Some(Popup {
+        key: t.at,
+        kind,
+        from: v.get("replace_from")?.as_u64()? as usize,
+        items,
+        word: String::new(),
+        selected: None,
+    })
+}
+
+/// The popup under the caret: a count in a live region, then the filtered items as selectable
+/// buttons. Returns the item clicked, if any. Clicking doesn't choose anything else: the popup
+/// only ever inserts what was picked.
+fn draw_popup(ui: &mut egui::Ui, editor: egui::Id, cursor: Option<egui::Rect>, p: &Popup, word: &str, items: &[Hint]) -> Option<usize> {
+    let pos = cursor.map_or_else(|| ui.ctx().content_rect().left_top(), |r| egui::pos2(r.min.x, r.max.y + 2.0));
+    let mut clicked = None;
+    let shown = egui::Area::new(editor.with("code_hints"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_min_width(HINTS_W);
+                ui.set_max_width(HINTS_W * 1.5);
+                let kind = match p.kind {
+                    CompletionKind::Type => tr!("types"),
+                    CompletionKind::Member => tr!("members"),
+                    CompletionKind::Identifier => tr!("names"),
+                };
+                let count = trn!("{n} match", "{n} matches", items.len());
+                let head = ui.label(text(Type::Caption, tr!("Code hints · {kind} · {count}", kind = kind, count = count)));
+                ui.ctx().accesskit_node_builder(head.id, |n| n.set_live(egui::accesskit::Live::Polite));
+                ui.label(text(Type::Caption, tr!("Up and Down choose one; Return or Tab inserts it; Escape closes.")));
+                ui.separator();
+                if items.is_empty() {
+                    ui.label(text(Type::Body, tr!("No matches for “{word}”", word = word)));
+                } else {
+                    egui::ScrollArea::vertical().id_salt("act_code_hints").max_height(HINTS_MAX_H).auto_shrink([false, true]).show(ui, |ui| {
+                        for (i, h) in items.iter().enumerate() {
+                            let detail = format!("{} · {}", crate::i18n::t(h.kind.label()), h.detail);
+                            let chosen = p.selected == Some(i);
+                            let r = ui.add(egui::Button::selectable(chosen, text(Type::Body, h.label.as_str())).min_size(egui::vec2(ui.available_width(), 0.0)));
+                            let name = format!("{} — {}", h.label, detail);
+                            // A list option to a screen reader: its name starts with the visible
+                            // name, and whether it is the chosen row is the selected state.
+                            ui.ctx().accesskit_node_builder(r.id, |n| {
+                                n.set_role(egui::accesskit::Role::ListBoxOption);
+                                n.set_label(&name);
+                                n.set_selected(chosen);
+                            });
+                            if r.clicked() {
+                                clicked = Some(i);
+                            }
+                            r.on_hover_text(detail);
+                        }
+                    });
+                }
+            });
+        });
+    ui.ctx().accesskit_node_builder(shown.response.id, |n| {
+        n.set_role(egui::accesskit::Role::ListBox);
+        n.set_label(tr!("Code hints"));
+    });
+    clicked
 }
 
 /// The keyframe the panel shows (the timeline being edited, its active layer and the keyframe
