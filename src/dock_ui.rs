@@ -86,6 +86,15 @@ pub struct DockView {
     pub(crate) stage: Option<Rect>,
     /// Floating windows placed this session (later frames leave them where the user put them).
     pub(crate) placed: HashSet<u32>,
+    /// Windows just restored from their chip: the next frame puts them back at their size.
+    pub(crate) restored: HashSet<u32>,
+    /// How many times a floating window was restored from its chip: a restored window is drawn
+    /// under a fresh id, so egui forgets the chip's size and place.
+    pub(crate) generations: HashMap<u32, u64>,
+    /// The floating window that should take the keyboard next frame (after restoring its chip).
+    pub(crate) focus_float: Option<u32>,
+    /// The chip that should take the keyboard next frame (after collapsing).
+    pub(crate) focus_chip: Option<Panel>,
     /// Where windows of their own are now (desktop points), kept when AniCraft quits.
     pub(crate) live: HashMap<u32, ([f32; 2], [f32; 2])>,
     /// Windows of their own on the desktop (points): drop targets for a drag.
@@ -153,6 +162,8 @@ pub(crate) enum Act {
     Flyout(Option<Panel>),
     /// The panel's section of the user guide (ADR 0096).
     Help(Panel),
+    /// Collapse a floating panel to its chip, or restore it (#744).
+    Chip(Panel, bool),
 }
 
 /// Where a control is, in its id: a panel's tab or menu is drawn in one place a frame, but a
@@ -284,6 +295,32 @@ impl App {
         self.dock_view.save = true;
     }
 
+    /// Keeps the Actions panel's chip in step with the session's view state (#744), after
+    /// `view.actions_collapse` or `view.actions_restore` ran.
+    pub(crate) fn sync_actions_chip(&mut self) {
+        let collapsed = self.s.actions_collapsed;
+        if !self.dock.is_floating(Panel::Actions) {
+            // The command names the panel: show it (as a chip, or restored) even from closed.
+            self.show_panel(Panel::Actions);
+        }
+        let changed = self.dock.set_chipped(Panel::Actions, collapsed);
+        if let Some(id) = self.dock.floating.iter().find(|f| f.tabs.contains(&Panel::Actions)).map(|f| f.id) {
+            if collapsed {
+                self.dock_view.restored.remove(&id);
+                self.dock_view.focus_chip = Some(Panel::Actions);
+            } else {
+                // The window was a chip: take the panel's size and place back next frame.
+                self.dock_view.restored.insert(id);
+                *self.dock_view.generations.entry(id).or_default() += 1;
+                self.dock_view.focus_float = Some(id);
+            }
+        }
+        self.s.actions_collapsed = collapsed;
+        if changed {
+            self.dock_changed();
+        }
+    }
+
     /// Window › Workspace: switches to a workspace, as it was last arranged.
     pub fn switch_workspace(&mut self, key: &str) {
         self.unhide_panels();
@@ -344,9 +381,17 @@ impl App {
     }
 
     fn set_layout(&mut self, l: Layout) {
+        self.s.actions_collapsed = l.is_chipped(Panel::Actions);
+        // A fresh window state for each floating window, so the layout's place and size win.
+        for f in &l.floating {
+            *self.dock_view.generations.entry(f.id).or_default() += 1;
+        }
         self.dock = l;
         self.dock_view.epoch += 1;
         self.dock_view.placed.clear();
+        self.dock_view.restored.clear();
+        self.dock_view.focus_float = None;
+        self.dock_view.focus_chip = None;
         self.dock_view.flyout = None;
         self.dock_changed();
     }
@@ -375,7 +420,10 @@ pub fn remember(app: &mut App) {
     for f in &mut app.dock.floating {
         if let Some((at, size)) = live.get(&f.id) {
             f.at = crate::platform::window_positions().then_some(*at).or(f.at);
-            f.size = *size;
+            // A chip's window is the chip's size: the panel's own size is kept for restoring it.
+            if !f.collapsed {
+                f.size = *size;
+            }
         }
     }
     app.dock.tidy();
@@ -923,6 +971,10 @@ pub(crate) fn panel_menu(ui: &mut egui::Ui, at: Where, p: Panel, layout: &Layout
             }
         }
         Where::Floating { window, tabs } => {
+            // The Actions panel can shrink to a chip (#744); the keyboard's way to it.
+            if p.floats_only() && item(ui, tr!("Collapse to a Chip")) {
+                acts.push(Act::Chip(p, true));
+            }
             // A panel next to the Actions panel goes back alone: the window stays with it.
             if !pinned && item(ui, tr!("Dock")) {
                 acts.push(if tabs > 1 && !layout.holds_float_only(window) { Act::DockBackWindow(window) } else { Act::DockBack(p) });
@@ -1439,6 +1491,15 @@ pub(crate) fn apply(app: &mut App, acts: Vec<Act>) {
                 changed = true;
             }
             Act::Help(p) => app.open_help(crate::context_help::panel_topic(p)),
+            Act::Chip(p, collapsed) => {
+                if p != Panel::Actions {
+                    continue;
+                }
+                let id = if collapsed { "view.actions_collapse" } else { "view.actions_restore" };
+                if app.run(id, serde_json::json!({})).is_some() {
+                    changed = true;
+                }
+            }
             Act::Flyout(p) => {
                 app.dock_view.flyout = p;
                 if let Some(p) = p
@@ -1740,6 +1801,76 @@ mod tests {
         let Some(Place::Docked { side: Side::Right, group, .. }) = app.dock.place(Panel::Timeline) else { panic!("{:?}", app.dock.place(Panel::Timeline)) };
         assert_eq!(app.dock.right.groups[group].tabs, vec![Panel::Library, Panel::MovieExplorer, Panel::Timeline]);
         assert!(app.dock.top.groups.is_empty(), "the top dock is gone with its last group");
+    }
+
+    #[test]
+    fn the_actions_panel_collapses_to_a_chip_and_restores_its_place() {
+        let (mut app, ctx) = app();
+        app.show_panel(Panel::Actions);
+        settle(&ctx, &mut app);
+        let id = app.dock.floating.iter().find(|f| f.tabs.contains(&Panel::Actions)).expect("the Actions window").id;
+        let before = drawn(&app, Over::Window(id)).expect("the panel window").rect;
+        let size = app.dock.floating.iter().find(|f| f.id == id).expect("window").size;
+        // Collapse: the panel becomes a chip, at the panel's place and much smaller.
+        app.run("view.actions_collapse", serde_json::json!({}));
+        settle(&ctx, &mut app);
+        assert!(app.s.actions_collapsed && app.dock.is_chipped(Panel::Actions));
+        let said = app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(said.contains("chip"), "the status bar says so: {said}");
+        let chip = ctx.read_response(crate::dock_float::chip_id(Panel::Actions)).map(|r| r.rect).expect("the chip is drawn");
+        assert!(chip.width() < before.width() && chip.height() < before.height(), "a compact chip: {chip:?} vs {before:?}");
+        assert!((chip.left() - before.left()).abs() < 2.0 && (chip.top() - before.top()).abs() < 2.0, "at the panel's place: {chip:?} vs {before:?}");
+        // Dragged, the chip moves; the panel comes back where the chip was left.
+        let moved = chip.center() + vec2(46.0, 34.0);
+        drag(&ctx, &mut app, chip.center(), moved);
+        let chip = ctx.read_response(crate::dock_float::chip_id(Panel::Actions)).map(|r| r.rect).expect("the chip is drawn");
+        assert!((chip.center() - moved).length() < 6.0, "the chip followed the pointer: {chip:?} -> {moved:?}");
+        // Enter on the focused chip restores the panel, its earlier size and the chip's place,
+        // with the keyboard in it.
+        ctx.memory_mut(|m| m.request_focus(crate::dock_float::chip_id(Panel::Actions)));
+        frame(&ctx, &mut app, key(egui::Key::Enter));
+        settle(&ctx, &mut app);
+        assert!(!app.s.actions_collapsed && !app.dock.is_chipped(Panel::Actions));
+        let said = app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(said.contains("restored"), "the status bar says so: {said}");
+        let back = drawn(&app, Over::Window(id)).expect("the panel window is back").rect;
+        assert!((back.left() - chip.left()).abs() < 3.0 && (back.top() - chip.top()).abs() < 3.0, "where the chip was: {back:?} vs {chip:?}");
+        assert!((back.width() - size[0]).abs() < 3.0 && (back.height() - size[1]).abs() < 3.0, "its earlier size: {back:?} vs {size:?}");
+        assert_eq!(a11y::focused_region(&ctx), Some(a11y::Region::Panel(Panel::Actions)), "the keyboard goes into the restored panel");
+    }
+
+    #[test]
+    fn the_actions_chip_is_kept_with_the_workspace() {
+        let (mut app, ctx) = app();
+        app.show_panel(Panel::Actions);
+        settle(&ctx, &mut app);
+        app.run("view.actions_collapse", serde_json::json!({}));
+        settle(&ctx, &mut app);
+        let kept = app.prefs.workspaces.live.get("essentials").expect("the arrangement is kept").clone();
+        assert!(kept.is_chipped(Panel::Actions), "the chip is in the workspace's arrangement");
+        // Another workspace and back: it opens as it was left.
+        app.switch_workspace("animator");
+        assert!(!app.dock.is_chipped(Panel::Actions));
+        app.switch_workspace("essentials");
+        settle(&ctx, &mut app);
+        assert!(app.dock.is_chipped(Panel::Actions) && app.s.actions_collapsed);
+        assert!(ctx.read_response(crate::dock_float::chip_id(Panel::Actions)).is_some(), "a chip, not the panel");
+    }
+
+    #[test]
+    fn a_chip_draws_in_a_window_of_its_own() {
+        let (mut app, ctx) = app();
+        ctx.set_embed_viewports(false);
+        app.show_panel(Panel::Actions);
+        settle(&ctx, &mut app);
+        app.run("view.actions_collapse", serde_json::json!({}));
+        settle(&ctx, &mut app);
+        let id = app.dock.floating.iter().find(|f| f.tabs.contains(&Panel::Actions)).expect("the Actions window").id;
+        assert!(app.dock.is_chipped(Panel::Actions));
+        assert!(!app.dock_view.placed.contains(&id), "a window of its own, not an egui window inside");
+        app.run("view.actions_restore", serde_json::json!({}));
+        settle(&ctx, &mut app);
+        assert!(!app.dock.is_chipped(Panel::Actions));
     }
 
     #[test]

@@ -230,6 +230,10 @@ pub struct Float {
     /// system place it.
     pub at: Option<[f32; 2]>,
     pub size: [f32; 2],
+    /// Collapsed to a compact chip at `at` (the Actions panel, #744); `size` is the panel's,
+    /// kept for restoring it.
+    #[serde(default)]
+    pub collapsed: bool,
     /// Names its window while it is open, however its tabs change (never 0 once tidied).
     pub id: u32,
     /// The first tab, for versions before tabbed windows (they read only this one).
@@ -238,7 +242,7 @@ pub struct Float {
 
 impl Float {
     fn new(tabs: Vec<Panel>, at: Option<[f32; 2]>, size: [f32; 2], id: u32) -> Float {
-        Float { panel: tabs.first().copied(), tabs, active: 0, at, size, id }
+        Float { panel: tabs.first().copied(), tabs, active: 0, at, size, collapsed: false, id }
     }
 
     /// The panel shown.
@@ -260,6 +264,7 @@ struct FloatFile {
     at: Option<[f32; 2]>,
     #[serde(deserialize_with = "lenient_option")]
     size: Option<[f32; 2]>,
+    collapsed: bool,
     id: u32,
 }
 
@@ -267,7 +272,7 @@ impl From<FloatFile> for Float {
     fn from(f: FloatFile) -> Float {
         let tabs = if f.tabs.is_empty() { f.panel.into_iter().collect() } else { f.tabs };
         let size = f.size.or_else(|| tabs.first().map(|p| p.float_size())).unwrap_or([MIN_FLOAT, MIN_FLOAT]);
-        Float { active: f.active, ..Float::new(tabs, f.at, size, f.id) }
+        Float { active: f.active, collapsed: f.collapsed, ..Float::new(tabs, f.at, size, f.id) }
     }
 }
 
@@ -403,6 +408,27 @@ impl Layout {
 
     pub fn is_floating(&self, p: Panel) -> bool {
         matches!(self.place(p), Some(Place::Floating { .. }))
+    }
+
+    /// Floating `p` is collapsed to its compact chip (#744).
+    pub fn is_chipped(&self, p: Panel) -> bool {
+        match self.place(p) {
+            Some(Place::Floating { window, .. }) => self.floating.get(window).is_some_and(|f| f.collapsed),
+            _ => false,
+        }
+    }
+
+    /// Collapses floating `p` to its chip, or restores it; a panel that isn't floating stays as
+    /// it is. Its size and position are kept, so restoring puts the panel back where the chip
+    /// is. Returns whether it changed.
+    pub fn set_chipped(&mut self, p: Panel, collapsed: bool) -> bool {
+        let Some(Place::Floating { window, .. }) = self.place(p) else { return false };
+        let Some(f) = self.floating.get_mut(window) else { return false };
+        if f.collapsed == collapsed {
+            return false;
+        }
+        f.collapsed = collapsed;
+        true
     }
 
     /// The side whose dock is collapsed to icons with `p` in it.
@@ -755,6 +781,8 @@ impl Layout {
                 f.active = 0;
             }
             f.panel = f.tabs.first().copied();
+            // Only a panel that always floats has a chip (the Actions panel, #744).
+            f.collapsed &= f.tabs.iter().any(|p| p.floats_only());
             f.at = f.at.filter(|a| a.iter().all(|v| v.is_finite() && v.abs() < 1e6));
             for v in &mut f.size {
                 *v = if v.is_finite() { v.clamp(MIN_FLOAT, MAX_ZONE) } else { MIN_FLOAT };
@@ -1223,6 +1251,48 @@ mod tests {
         l.close(Panel::Output);
         l.show(Panel::Output);
         assert!(l.is_floating(Panel::Output));
+    }
+
+    #[test]
+    fn the_actions_chip_keeps_its_size_and_position_and_round_trips() {
+        let mut l = with_actions_floating();
+        let id = l.floating.iter().find(|f| f.tabs.contains(&Panel::Actions)).expect("window").id;
+        l.move_to(Panel::Actions, Target::Float(Some([120.0, 80.0])));
+        let (at, size) = l.floating.iter().find(|f| f.id == id).map(|f| (f.at, f.size)).expect("window");
+        assert_eq!(at, Some([120.0, 80.0]));
+        assert!(!l.is_chipped(Panel::Actions));
+        assert!(l.set_chipped(Panel::Actions, true));
+        assert!(l.is_chipped(Panel::Actions));
+        // Collapsed: the chip is at the panel's place and the panel's size is kept for it.
+        let chip = l.floating.iter().find(|f| f.id == id).expect("window");
+        assert_eq!((chip.at, chip.size, chip.collapsed), (at, size, true));
+        // Kept with the workspace, as it is.
+        let mut w = Workspaces::default();
+        w.keep(&l);
+        let json = serde_json::to_string(&w).expect("json");
+        let back: Workspaces = serde_json::from_str(&json).expect("read");
+        assert_eq!(back.layout(), l);
+        assert!(back.layout().is_chipped(Panel::Actions), "the chip is remembered");
+        // Restored: the panel is back at the chip's place, its earlier size kept.
+        let mut back_layout = back.layout();
+        assert!(back_layout.set_chipped(Panel::Actions, false));
+        assert!(!back_layout.is_chipped(Panel::Actions));
+        let panel = back_layout.floating.iter().find(|f| f.id == id).expect("window");
+        assert_eq!((panel.at, panel.size), (at, size));
+        // Only a panel that always floats keeps a chip.
+        back_layout.set_chipped(Panel::Actions, true);
+        back_layout.tidy();
+        assert!(back_layout.is_chipped(Panel::Actions));
+    }
+
+    #[test]
+    fn a_float_from_before_the_chip_opens_uncollapsed() {
+        let json = r#"{"current":"essentials","live":{"essentials":{"floating":[{"tabs":["actions"],"at":[10,20],"size":[460,520],"id":1}]}}}"#;
+        let w = lenient_workspaces(&mut serde_json::Deserializer::from_str(json)).expect("never fails");
+        let l = w.layout();
+        let f = l.floating.iter().find(|f| f.tabs.contains(&Panel::Actions)).expect("the Actions window");
+        assert!(!f.collapsed, "an older file's window is open, not a chip");
+        assert_eq!((f.at, f.size), (Some([10.0, 20.0]), [460.0, 520.0]));
     }
 
     #[test]
