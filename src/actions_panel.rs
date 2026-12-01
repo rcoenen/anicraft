@@ -378,9 +378,20 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
     let room = ui.available_height();
     let width = ui.available_width();
     let scroll_to = app.actions.scroll_to.take();
-    let view = app.s.script_view;
+    // Typing must never edit a line that isn't shown: when the code takes the keyboard, every
+    // closed block opens first (the caret moves with its line), so the whole script is in the
+    // editor's buffer. Folding is a view; the script itself is untouched either way.
+    if ui.ctx().memory(|m| m.has_focus(editor_id)) && !app.s.script_view.folds.is_empty() {
+        let at = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).and_then(|st| st.cursor.char_range()).map_or(0, |r| r.primary.index.into());
+        let moved = crate::code_editor::caret_after_unfold(&edited, &app.s.script_view.folds, at);
+        crate::code_editor::set_caret(ui.ctx(), editor_id, moved);
+        if app.run("script.fold_all", json!({"fold": false})).is_some() {
+            app.status_ok(tr!("Blocks unfolded to edit"));
+        }
+    }
+    let view = app.s.script_view.clone();
     let mut editor = |ui: &mut egui::Ui| {
-        CodeEditor::new(editor_id, &mut edited)
+        let shown = CodeEditor::new(editor_id, &mut edited)
             .name(tr!("Frame script"))
             .hint(tr!("// Type or paste a frame script"))
             .problems(&bad)
@@ -389,11 +400,17 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
             .word_wrap(view.word_wrap)
             .invisibles(view.invisibles)
             .line_numbers(view.line_numbers)
+            .folding_margin(view.folding_margin)
+            .folds(&view.folds)
             .rows(12)
-            .show(ui)
-            .changed()
+            .show(ui);
+        (shown.changed(), shown.fold)
     };
-    let changed = if room.is_finite() { ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui)).inner } else { editor(ui) };
+    let (changed, fold) = if room.is_finite() { ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui)).inner } else { editor(ui) };
+    // A fold box is a control like any other: it changes the view through the registry.
+    if let Some(region) = fold {
+        app.request("script.fold_toggle", json!({"line": region.start}));
+    }
     // The caret, where egui keeps it for this editor.
     let at = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).and_then(|st| st.cursor.char_range()).map_or(0, |r| r.primary.index.into());
     let (line, column, total) = caret_position(&edited, at);
@@ -409,16 +426,18 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
 }
 
 /// How the Actions panel's code editor shows (View › Word Wrap, Show Invisible Characters, Line
-/// Numbers; #725), into the preferences so it comes back next session: like the rulers and grid,
-/// never in screenshot or test runs, which don't write the user's preferences.
+/// Numbers and Folding Margin; #725, #722), into the preferences so it comes back next session:
+/// like the rulers and grid, never in screenshot or test runs, which don't write the user's
+/// preferences. Folding itself is not kept: the blocks are the one script's.
 pub fn sync_view(app: &mut App) {
-    let v = app.s.script_view;
-    if (v.word_wrap, v.invisibles, v.line_numbers) == (app.prefs.word_wrap, app.prefs.invisibles, app.prefs.line_numbers) {
+    let v = &app.s.script_view;
+    if (v.word_wrap, v.invisibles, v.line_numbers, v.folding_margin) == (app.prefs.word_wrap, app.prefs.invisibles, app.prefs.line_numbers, app.prefs.folding_margin) {
         return;
     }
     app.prefs.word_wrap = v.word_wrap;
     app.prefs.invisibles = v.invisibles;
     app.prefs.line_numbers = v.line_numbers;
+    app.prefs.folding_margin = v.folding_margin;
     if app.shot.is_none()
         && let Err(e) = app.prefs.save()
     {

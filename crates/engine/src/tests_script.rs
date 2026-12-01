@@ -826,13 +826,14 @@ fn goto_line_reports_the_start_of_a_line_and_clamps_out_of_range() {
 #[test]
 fn script_view_options_toggle_and_are_set_without_changing_the_document() {
     let cmds = crate::commands();
-    for id in ["script.word_wrap", "script.invisibles", "script.line_numbers"] {
+    for id in ["script.word_wrap", "script.invisibles", "script.line_numbers", "script.folding_margin", "script.fold_toggle", "script.fold_all"] {
         let spec = cmds.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("{id} is registered"));
         assert_eq!((spec.menu, spec.mutates), ("View", false), "{id} is a View setting, not an edit");
         assert!(crate::cmds_plugin::plugin_may_call(id).is_err(), "a plug-in can't change how the code shows: {id}");
     }
     let mut s = Session::new(sample::interactive());
-    assert_eq!(s.script_view, crate::ScriptView { word_wrap: false, invisibles: false, line_numbers: true }, "as the editor opens");
+    assert_eq!(s.script_view, crate::ScriptView::default(), "as the editor opens");
+    assert_eq!((s.script_view.word_wrap, s.script_view.invisibles, s.script_view.line_numbers, s.script_view.folding_margin), (false, false, true, true), "line numbers and folding on, wrapping and marks off");
     let steps = s.history().undo_len();
     // Leaving `on` out turns the option over; giving it sets it either way.
     let v = s.execute("script.word_wrap", &json!({})).unwrap();
@@ -849,4 +850,73 @@ fn script_view_options_toggle_and_are_set_without_changing_the_document() {
     assert!(!s.is_dirty());
     // A value that isn't a bool is refused, not read as a toggle.
     assert!(s.execute("script.word_wrap", &json!({"on": "yes"})).is_err());
+}
+
+// ----- folding and the caret's blocks (#722) --------------------------------------------------
+
+/// A script with a function, an array and a block comment, each over more than one line, on the
+/// top layer's first keyframe.
+fn blocked_script() -> (Session, u64, String) {
+    let mut s = Session::new(sample::interactive());
+    s.execute("scene.select", &json!({"scene": 0})).unwrap();
+    let top = s.doc.timeline(0).layers[0].id.0;
+    let text = "function greet(who:String):void {\n    trace(who);\n}\n\nvar names:Array = [\n    \"a\",\n    \"b\"\n];\n\n/* kept\n   on two lines */\nstop();\n";
+    s.execute("script.set", &json!({"layer": top, "frame": 0, "text": text})).unwrap();
+    (s, top, text.to_string())
+}
+
+#[test]
+fn folding_margin_is_a_view_option_kept_beside_the_other_three() {
+    let mut s = Session::new(sample::interactive());
+    assert!(s.script_view.folding_margin, "the margin shows as the editor opens");
+    let v = s.execute("script.folding_margin", &json!({})).unwrap();
+    assert_eq!((v["folding_margin"].as_bool(), s.script_view.folding_margin), (Some(false), false), "leaving 'on' out turns it over");
+    assert_eq!(s.execute("script.folding_margin", &json!({"on": true})).unwrap()["folding_margin"], true);
+    assert!(s.execute("script.folding_margin", &json!({"on": "yes"})).is_err());
+}
+
+#[test]
+fn a_block_folds_and_unfolds_at_its_line_without_touching_the_script() {
+    let (mut s, _top, text) = blocked_script();
+    let steps = s.history().undo_len();
+    let dirty = s.is_dirty();
+    // Line 2 is inside the function; line 6 inside the array; line 10 opens the comment.
+    for (line, start, end) in [(2u64, 1u32, 3u32), (6, 5, 8), (10, 10, 11)] {
+        let v = s.execute("script.fold_toggle", &json!({"line": line})).unwrap();
+        assert_eq!((v["start"].as_u64(), v["end"].as_u64(), v["folded"].as_bool()), (Some(u64::from(start)), Some(u64::from(end)), Some(true)), "line {line}");
+        assert!(s.script_view.folds.contains(&(start, end)));
+        // Again unfolds it.
+        let v = s.execute("script.fold_toggle", &json!({"line": line})).unwrap();
+        assert_eq!(v["folded"].as_bool(), Some(false));
+        assert!(!s.script_view.folds.contains(&(start, end)));
+    }
+    // A blank line outside every block has nothing to fold; a bad line is refused, not a panic,
+    // and a line below 1 clamps to the first as Go to Line's does.
+    assert!(s.execute("script.fold_toggle", &json!({"line": 4})).is_err());
+    assert_eq!(s.execute("script.fold_toggle", &json!({"line": 0})).unwrap()["start"], 1);
+    assert_eq!(s.execute("script.fold_toggle", &json!({"line": 0})).unwrap()["folded"], false, "the second turn takes it back");
+    assert!(s.execute("script.fold_toggle", &json!({"line": u64::MAX})).is_err());
+    assert!(s.execute("script.fold_toggle", &json!({"line": "two"})).is_err());
+    // Folding is a view: no undo step, no change to the document or the script's text.
+    assert_eq!(s.history().undo_len(), steps);
+    assert_eq!(s.is_dirty(), dirty, "folding changes no document");
+    assert!(s.script_view.folds.is_empty());
+    assert_eq!(kept(&s, 0, 0), Some((Language::ActionScript3, text)), "the script is kept verbatim");
+}
+
+#[test]
+fn fold_all_folds_every_block_or_unfolds_them_and_turns_over_when_asked() {
+    let (mut s, _top, _text) = blocked_script();
+    let v = s.execute("script.fold_all", &json!({})).unwrap();
+    assert_eq!((v["folded"].as_bool(), v["folded_blocks"].as_u64()), (Some(true), Some(3)), "the function, the array and the comment");
+    assert_eq!(s.script_view.folds.len(), 3);
+    // Again, with nothing to unfold it folds again; folded, it unfolds.
+    let v = s.execute("script.fold_all", &json!({})).unwrap();
+    assert_eq!((v["folded"].as_bool(), v["folded_blocks"].as_u64()), (Some(false), Some(0)));
+    assert!(s.script_view.folds.is_empty());
+    assert_eq!(s.execute("script.fold_all", &json!({"fold": true})).unwrap()["folded_blocks"], 3);
+    assert_eq!(s.execute("script.fold_all", &json!({"fold": true})).unwrap()["folded_blocks"], 3, "true keeps them folded");
+    assert_eq!(s.execute("script.fold_all", &json!({"fold": false})).unwrap()["folded"], false);
+    assert!(s.script_view.folds.is_empty());
+    assert!(s.execute("script.fold_all", &json!({"fold": "yes"})).is_err());
 }

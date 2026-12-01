@@ -845,8 +845,14 @@ impl App {
         session.filter_presets.restore_hidden(&prefs.filter_presets_hidden);
         // Whether rulers, grid and guides show and snap carries over between sessions (ADR 0076).
         session.aids = prefs.aids;
-        // How the Actions panel's code editor shows (#725).
-        session.script_view = anicraft_engine::ScriptView { word_wrap: prefs.word_wrap, invisibles: prefs.invisibles, line_numbers: prefs.line_numbers };
+        // How the Actions panel's code editor shows (#725, #722): folding itself is not kept.
+        session.script_view = anicraft_engine::ScriptView {
+            word_wrap: prefs.word_wrap,
+            invisibles: prefs.invisibles,
+            line_numbers: prefs.line_numbers,
+            folding_margin: prefs.folding_margin,
+            ..Default::default()
+        };
         // The editor draws as Animate does: merge drawing, until Object Drawing (J) is switched on.
         session.style.object_drawing = false;
         let mut app = App {
@@ -1160,6 +1166,22 @@ impl App {
                 }
                 if id == "script.line_numbers" {
                     self.status_ok(if self.s.script_view.line_numbers { tr!("Line numbers shown") } else { tr!("Line numbers hidden") });
+                }
+                if id == "script.folding_margin" {
+                    self.status_ok(if self.s.script_view.folding_margin { tr!("Folding margin shown") } else { tr!("Folding margin hidden") });
+                }
+                // Folding says which lines went or came back, in the status bar's live region.
+                if id == "script.fold_toggle"
+                    && let (Some(start), Some(end)) = (v["start"].as_u64(), v["end"].as_u64())
+                {
+                    self.status_ok(if v["folded"].as_bool() == Some(true) {
+                        tr!("Folded lines {start} to {end}", start = start, end = end)
+                    } else {
+                        tr!("Unfolded lines {start} to {end}", start = start, end = end)
+                    });
+                }
+                if id == "script.fold_all" {
+                    self.status_ok(if v["folded"].as_bool() == Some(true) { tr!("Folded every block") } else { tr!("Unfolded every block") });
                 }
                 Some(v)
             }
@@ -4230,6 +4252,13 @@ impl App {
             && let Some(p) = timeline::range_params(self)
         {
             self.request(id, p);
+            return;
+        }
+        // Fold at the caret's line, as View › Toggle Fold does (#722).
+        if id == "script.fold_toggle"
+            && let Some((line, _, _)) = self.actions.caret
+        {
+            self.request(id, json!({"line": line}));
             return;
         }
         self.request(id, json!({}));

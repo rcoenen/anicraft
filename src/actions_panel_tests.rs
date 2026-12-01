@@ -367,10 +367,10 @@ fn wrap_and_invisible_marks_change_how_the_code_shows_and_not_the_script() {
 #[test]
 fn script_view_preferences_round_trip_and_older_files_open_with_the_defaults() {
     let older = crate::prefs::Prefs::from_json(r#"{"ui_scale": 1.25}"#);
-    assert_eq!((older.word_wrap, older.invisibles, older.line_numbers), (false, false, true), "line numbers on, wrapping and marks off");
-    let chosen = crate::prefs::Prefs { word_wrap: true, invisibles: true, line_numbers: false, ..Default::default() };
+    assert_eq!((older.word_wrap, older.invisibles, older.line_numbers, older.folding_margin), (false, false, true, true), "line numbers and the folding margin on, wrapping and marks off");
+    let chosen = crate::prefs::Prefs { word_wrap: true, invisibles: true, line_numbers: false, folding_margin: false, ..Default::default() };
     let back = crate::prefs::Prefs::from_json(&serde_json::to_string(&chosen).unwrap());
-    assert_eq!((back.word_wrap, back.invisibles, back.line_numbers), (true, true, false));
+    assert_eq!((back.word_wrap, back.invisibles, back.line_numbers, back.folding_margin), (true, true, false, false));
 }
 
 // ----- instance events, in Properties -------------------------------------------------------
@@ -441,3 +441,110 @@ fn an_input_texts_change_event_is_edited_in_properties() {
     assert_eq!(field(&ui), Some(0));
 }
 
+
+// ----- folding and the caret's block (#722) --------------------------------------------------
+
+/// A movie whose top layer's first keyframe keeps `text`.
+fn with_script(text: &str) -> (Session, u64) {
+    let mut s = Session::new(sample::interactive());
+    s.execute("scene.select", &json!({"scene": 0})).unwrap();
+    let top = s.doc.timeline(0).layers[0].id.0;
+    script(&mut s, None, top, 0, text);
+    (s, top)
+}
+
+/// The line numbers as the gutter shows them, one entry per logical line.
+fn gutter_numbers(ui: &Ui) -> Vec<String> {
+    ui.nodes
+        .values()
+        .filter(|n| n.role() == egui::accesskit::Role::Label)
+        .filter_map(|n| n.value())
+        .find(|v| v.contains('\n') && v.lines().all(|l| l.trim().parse::<u32>().is_ok()))
+        .map(|v| v.lines().map(|l| l.trim().to_string()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn folding_a_block_hides_its_lines_skips_their_numbers_and_keeps_the_script() {
+    let text = "function greet():void {\n    trace(\"hi\");\n}\nstop();";
+    let (s, top) = with_script(text);
+    let mut ui = open_panel(s);
+    assert_eq!(ui.editor().as_deref(), Some(text));
+    assert!(ui.has("Fold line 1"), "the function's fold box is a button: {:?}", ui.texts());
+    assert_eq!(ui.nodes[&ui.find("Fold line 1").unwrap()].is_expanded(), Some(true), "the block says it is open");
+    ui.click("Fold line 1");
+    // Its inner lines are hidden, the outside line stays, and the numbers skip what is hidden.
+    assert_eq!(ui.editor().as_deref(), Some("function greet():void {\nstop();"), "the script shows the block's first line and the rest");
+    assert_eq!(gutter_numbers(&ui), ["1", "4"], "the numbers skip the hidden lines");
+    assert!(ui.has("Unfold line 1"), "the box turns into an unfold button: {:?}", ui.texts());
+    assert_eq!(ui.nodes[&ui.find("Unfold line 1").unwrap()].is_expanded(), Some(false), "and says it is closed");
+    // The document still holds every line, byte for byte.
+    assert!(matches!(ui.held(top, 0), Some(FrameScript::Source(s)) if s.text == text), "{:?}", ui.held(top, 0));
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Folded lines 1 to 3"), "the fold is announced: {:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
+    // Unfolding brings every line back cleanly.
+    ui.click("Unfold line 1");
+    assert_eq!(ui.editor().as_deref(), Some(text));
+    assert_eq!(gutter_numbers(&ui), ["1", "2", "3", "4"]);
+    assert!(matches!(ui.held(top, 0), Some(FrameScript::Source(s)) if s.text == text));
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Unfolded lines 1 to 3"));
+}
+
+#[test]
+fn folding_and_unfolding_every_block_leaves_the_script_alone() {
+    let text = "function f():void {\n    trace(1);\n}\nvar a:Array = [\n    1,\n    2\n];";
+    let (s, top) = with_script(text);
+    let mut ui = open_panel(s);
+    ui.app.run("script.fold_all", json!({"fold": true}));
+    ui.settle();
+    assert_eq!(ui.app.s.script_view.folds.len(), 2, "the function and the array");
+    assert_eq!(ui.editor().as_deref(), Some("function f():void {\nvar a:Array = ["), "only each block's first line shows");
+    assert_eq!(gutter_numbers(&ui), ["1", "4"]);
+    assert!(matches!(ui.held(top, 0), Some(FrameScript::Source(s)) if s.text == text), "the script is untouched");
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Folded every block"), "{:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
+    ui.app.run("script.fold_all", json!({"fold": false}));
+    ui.settle();
+    assert!(ui.app.s.script_view.folds.is_empty());
+    assert_eq!(ui.editor().as_deref(), Some(text));
+    assert_eq!(gutter_numbers(&ui), ["1", "2", "3", "4", "5", "6", "7"]);
+}
+
+#[test]
+fn hiding_the_folding_margin_takes_it_away_and_keeps_the_choice() {
+    let (s, _) = with_script("function f():void {\n    stop();\n}");
+    let mut ui = open_panel(s);
+    let with = editor_rect(&ui);
+    ui.app.run("script.folding_margin", json!({"on": false}));
+    ui.settle();
+    let without = editor_rect(&ui);
+    assert!(without.left() < with.left(), "the margin is gone: {with:?} then {without:?}");
+    assert!(without.width() > with.width(), "the code takes its width: {with:?} then {without:?}");
+    assert!(!ui.app.s.script_view.folding_margin && !ui.app.prefs.folding_margin, "the choice is kept with the preferences");
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Folding margin hidden"), "{:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
+    ui.app.run("script.folding_margin", json!({"on": true}));
+    ui.settle();
+    let back = editor_rect(&ui);
+    assert!(back.left() > without.left() && back.width() < without.width());
+    assert!(ui.app.prefs.folding_margin);
+}
+
+#[test]
+fn editing_with_a_block_folded_opens_it_first_and_keeps_every_hidden_line() {
+    let text = "function greet():void {\n    trace(\"hi\");\n}\nstop();";
+    let (s, top) = with_script(text);
+    let mut ui = open_panel(s);
+    ui.click("Fold line 1");
+    assert!(ui.editor().as_deref().is_some_and(|shown| shown.lines().count() < text.lines().count()), "the block is closed");
+    // Taking the keyboard opens it first: typing can never land on a hidden line.
+    let editor = ui.nodes.iter().find(|(_, n)| n.label() == Some("Frame script")).map(|(id, _)| *id).expect("the editor");
+    ui.act(editor, Action::Focus);
+    assert!(ui.app.s.script_view.folds.is_empty(), "no block stays folded under the keyboard");
+    assert_eq!(ui.editor().as_deref(), Some(text), "every hidden line is back");
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Blocks unfolded to edit"), "{:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
+    ui.frame(vec![Event::Text("// edit\n".into())]);
+    ui.settle();
+    assert!(
+        matches!(ui.held(top, 0), Some(FrameScript::Source(s)) if s.text.starts_with("// edit\n") && s.text.ends_with(text)),
+        "the typed line is added and every original line is still there: {:?}",
+        ui.held(top, 0)
+    );
+}

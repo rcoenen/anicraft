@@ -148,6 +148,9 @@ pub struct Prefs {
     /// View › Line Numbers (#725): the gutter beside the code. On in older files, as it was
     /// always there.
     pub line_numbers: bool,
+    /// View › Folding Margin (#722): the narrow margin beside the numbers, with a fold box on
+    /// the first line of each foldable block. On in older files.
+    pub folding_margin: bool,
     /// Keyboard shortcuts the user changed: action id → its full list of keys (empty =
     /// unbound). Actions not listed keep their defaults (`keymap`).
     pub shortcuts: std::collections::BTreeMap<String, Vec<String>>,
@@ -263,6 +266,7 @@ impl Default for Prefs {
             word_wrap: false,
             invisibles: false,
             line_numbers: true,
+            folding_margin: true,
             shortcuts: Default::default(),
             autosave: true,
             autosave_secs: 60,

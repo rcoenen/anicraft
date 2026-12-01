@@ -514,6 +514,7 @@ fn checked(app: &App, id: &str) -> Option<bool> {
         "script.word_wrap" => Some(app.s.script_view.word_wrap),
         "script.invisibles" => Some(app.s.script_view.invisibles),
         "script.line_numbers" => Some(app.s.script_view.line_numbers),
+        "script.folding_margin" => Some(app.s.script_view.folding_margin),
         _ => None,
     }
 }

@@ -187,10 +187,10 @@ there; lines with problems are marked by their numbers.
 
 ### How the code shows
 
-Three view options in the **View** menu change how the code looks, not the script; they are
+Four view options in the **View** menu change how the code looks, not the script; they are
 kept with your preferences, so the editor opens the same way next time. They work the same from
-the CLI and MCP (`script.word_wrap`, `script.invisibles`, `script.line_numbers`), each taking
-`{on}` or turning over when it is left out.
+the CLI and MCP (`script.word_wrap`, `script.invisibles`, `script.line_numbers`,
+`script.folding_margin`), each taking `{on}` or turning over when it is left out.
 
 * **Word wrap** (off at first): long lines wrap at word boundaries inside the editor instead of
   running past its edge, so there is nothing to scroll sideways. The gutter still numbers the
@@ -200,8 +200,35 @@ the CLI and MCP (`script.word_wrap`, `script.invisibles`, `script.line_numbers`)
   and the selection stay exactly where they were.
 * **Line numbers** (on at first): turn it off to take the gutter away; the code then uses the
   whole width.
+* **Folding margin** (on at first): a narrow margin between the numbers and the code. Turn it
+  off to take it away; the code then uses its width. Folded blocks stay folded while it is off,
+  and the hairline under a folded first line still says lines are hidden.
 
 Each says what it did in the status bar, so the change is heard as well as seen.
+
+### Folding blocks and matching brackets
+
+The folding margin puts a small box with a minus on the first line of every block that spans
+more than one line: a `{ … }` block (a function or method body, an `if` or `else`, a `for` or
+`while`), a `/* … */` comment, or a `[ … ]` array. A thin guide runs down from the box to the
+block's last line and turns a small hook there. Braces and brackets inside strings and comments
+never count.
+
+Click a box, or press **Enter** or **Space** on it, to fold the block: its first line stays
+and the lines after it hide, with a hairline under it where they began. The box becomes a plus,
+and the line numbers skip the hidden lines (1, 2, 10 — never 1, 2, 3). Fold again to bring
+every line back exactly as it was. **View › Toggle Fold** folds at the caret's line, and
+**View › Toggle All Folds** folds every block or unfolds them all; each says in the status bar
+which lines went or came back, and each works from the CLI and MCP too (`script.fold_toggle`,
+`script.fold_all`).
+
+The guide of the block holding the caret, the innermost one, is drawn in the accent colour; the
+others are muted. When the caret is just before or just after a bracket (`(`, `[` or `{`), the
+bracket and its partner each get a thin accent box, so a long block's ends are easy to find.
+
+Folding never changes the script. Taking the keyboard into the code opens every closed block
+first, so typing can never land on a line that isn't shown; the fold boxes then show minus
+again.
 
 ### Go to a line
 

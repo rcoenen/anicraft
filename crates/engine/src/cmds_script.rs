@@ -12,13 +12,17 @@
 //! as one undo step.
 //!
 //! How the script editor shows its code is a view setting, like the rulers and grid:
-//! `script.word_wrap`, `script.invisibles` and `script.line_numbers` set [`ScriptView`] on the
-//! session, which the editor keeps in its preferences. These change nothing in the document.
+//! `script.word_wrap`, `script.invisibles`, `script.line_numbers` and `script.folding_margin`
+//! set [`ScriptView`] on the session, which the editor keeps in its preferences. These change
+//! nothing in the document. `script.fold_toggle` and `script.fold_all` fold and unfold blocks in
+//! that view: the folded regions are kept there too, never in the script, so a folded line is
+//! only hidden on screen.
 
 use crate::cmds_actions::{Scope, keyframe_in};
 use crate::params::*;
 use crate::{CommandSpec, EngineError, Result, Session};
 use anicraft_doc::actions::as3::Problem;
+use anicraft_doc::actions::as3::fold;
 use anicraft_doc::actions::{self, CompileResult, FrameScript, Language, SourceScript};
 use anicraft_doc::player::{TimelineRef, link_problems};
 use anicraft_doc::{Document, Linkage, SymbolId, SymbolKind};
@@ -28,7 +32,7 @@ use std::sync::Arc;
 /// How the script editor shows its code (`View › Word Wrap` and the two beside it): the
 /// editor's working setting, like [`crate::ViewAids`], never the document's or its undo history.
 /// The desktop app keeps it in its preferences, so it comes back next session.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptView {
     /// Long lines wrap at word boundaries inside the editor instead of running past its edge.
     pub word_wrap: bool,
@@ -36,12 +40,18 @@ pub struct ScriptView {
     pub invisibles: bool,
     /// The line-number gutter shows beside the code.
     pub line_numbers: bool,
+    /// The folding margin shows beside the numbers.
+    pub folding_margin: bool,
+    /// The folded blocks, as 1-based `(first line, last line)` pairs. Only blocks that are still
+    /// foldable in the script shown apply; an edit that moves them simply drops them.
+    pub folds: std::collections::BTreeSet<(u32, u32)>,
 }
 
 impl Default for ScriptView {
     fn default() -> Self {
-        // As the editor opens: line numbers show; wrapping and the marks are off.
-        ScriptView { word_wrap: false, invisibles: false, line_numbers: true }
+        // As the editor opens: line numbers and the folding margin show; wrapping and the marks
+        // are off; nothing is folded.
+        ScriptView { word_wrap: false, invisibles: false, line_numbers: true, folding_margin: true, folds: Default::default() }
     }
 }
 
@@ -64,7 +74,15 @@ pub fn specs() -> Vec<CommandSpec> {
         c("script.word_wrap", "Word Wrap", "View", None, "{on?: bool} (default: toggle) long lines in the Actions panel's code wrap at word boundaries inside the editor instead of running past its edge; the gutter still numbers logical lines only; kept with the preferences, changes nothing in the document", false, |s, p| toggle_view(s, p, |v| &mut v.word_wrap)),
         c("script.invisibles", "Show Invisible Characters", "View", Some("Ctrl+Shift+8"), "{on?: bool} (default: toggle) spaces, tabs and line ends in the code shown as faint marks, without changing the script or where the caret and selection are; kept with the preferences", false, |s, p| toggle_view(s, p, |v| &mut v.invisibles)),
         c("script.line_numbers", "Line Numbers", "View", None, "{on?: bool} (default: toggle) the line-number gutter beside the code; off, the code takes its width; kept with the preferences", false, |s, p| toggle_view(s, p, |v| &mut v.line_numbers)),
+        c("script.folding_margin", "Folding Margin", "View", None, "{on?: bool} (default: toggle) the narrow margin beside the line numbers with a box on the first line of every foldable block; off, the code takes its width; kept with the preferences", false, |s, p| toggle_view(s, p, |v| &mut v.folding_margin)),
+        c("script.fold_toggle", "Toggle Fold", "View", None, "{line?: 1-based line (default: the first line)} folds or unfolds the innermost foldable block ({ } over more than one line, /* */, or [ ]) holding that line of the one kept frame script at that keyframe (default: the keyframe being edited), at the caret's line in the editor; changes the view only, never the script → {start, end, folded, folds}", false, fold_toggle),
+        c("script.fold_all", "Toggle All Folds", "View", None, "{fold?: bool} folds every foldable block in the one kept frame script at that keyframe, or unfolds them all when false; left out, turns them all over; changes the view only, never the script → {folded, folded_blocks, folds}", false, fold_all),
     ]
+}
+
+/// The folded blocks as the fold commands return them: `[[first line, last line], …]`.
+fn fold_list(folds: &std::collections::BTreeSet<(u32, u32)>) -> Value {
+    Value::Array(folds.iter().map(|(start, end)| json!([start, end])).collect())
 }
 
 /// A script view option toggled or set: `on` given sets it, left out turns it over. Returns the
@@ -77,8 +95,53 @@ fn toggle_view(s: &mut Session, p: &Value, field: fn(&mut ScriptView) -> &mut bo
 
 /// The script editor's view options, as its commands return them.
 pub(crate) fn script_view_json(s: &Session) -> Value {
-    let v = s.script_view;
-    json!({"word_wrap": v.word_wrap, "invisibles": v.invisibles, "line_numbers": v.line_numbers})
+    let v = &s.script_view;
+    json!({
+        "word_wrap": v.word_wrap,
+        "invisibles": v.invisibles,
+        "line_numbers": v.line_numbers,
+        "folding_margin": v.folding_margin,
+        "folds": fold_list(&v.folds),
+    })
+}
+
+/// The blocks of the kept script at a keyframe that can fold now, in line order.
+fn foldable(s: &mut Session, p: &Value) -> Result<Vec<fold::Fold>> {
+    let (_, k) = keyframe_in(s, p, Scope::Keeps)?;
+    Ok(fold::folds(kept_text(k)))
+}
+
+/// `script.fold_toggle`: the innermost foldable block holding `line`, folded or unfolded.
+fn fold_toggle(s: &mut Session, p: &Value) -> Result<Value> {
+    let line = opt_u64(p, "line")?.unwrap_or(1);
+    let line = u32::try_from(line).unwrap_or(u32::MAX).max(1);
+    let regions = foldable(s, p)?;
+    let region = fold::enclosing_in(&regions, line).ok_or_else(|| EngineError::State(format!("no multi-line block to fold at line {line}")))?;
+    let key = (region.start, region.end);
+    // A fold from another script stays only while it still names a block here.
+    s.script_view.folds.retain(|f| regions.iter().any(|r| (r.start, r.end) == *f));
+    let folded = if s.script_view.folds.remove(&key) {
+        false
+    } else {
+        s.script_view.folds.insert(key);
+        true
+    };
+    Ok(json!({"start": region.start, "end": region.end, "folded": folded, "folds": fold_list(&s.script_view.folds)}))
+}
+
+/// `script.fold_all`: every foldable block folded or unfolded. Left out, `fold` turns them over:
+/// any block folded means unfold them all, none folded means fold them all.
+fn fold_all(s: &mut Session, p: &Value) -> Result<Value> {
+    let want = opt_bool(p, "fold")?;
+    if want == Some(false) {
+        s.script_view.folds.clear();
+        return Ok(json!({"folded": false, "folded_blocks": 0, "folds": fold_list(&s.script_view.folds)}));
+    }
+    let regions = foldable(s, p)?;
+    s.script_view.folds.retain(|f| regions.iter().any(|r| (r.start, r.end) == *f));
+    let fold = want.unwrap_or(s.script_view.folds.is_empty());
+    s.script_view.folds = if fold { regions.iter().map(|r| (r.start, r.end)).collect() } else { Default::default() };
+    Ok(json!({"folded": fold, "folded_blocks": s.script_view.folds.len(), "folds": fold_list(&s.script_view.folds)}))
 }
 
 fn language(p: &Value) -> Result<Option<Language>> {

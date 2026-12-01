@@ -1,6 +1,6 @@
 # Command reference
 
-Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 426 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
+Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 429 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
 
 This page is generated from the command registry, so it always matches the version of AniCraft it came with.
 
@@ -134,6 +134,12 @@ This page is generated from the command registry, so it always matches the versi
   Parameters: `{on?: bool} (default: toggle) spaces, tabs and line ends in the code shown as faint marks, without changing the script or where the caret and selection are; kept with the preferences`
 - **Line Numbers** `script.line_numbers`
   Parameters: `{on?: bool} (default: toggle) the line-number gutter beside the code; off, the code takes its width; kept with the preferences`
+- **Folding Margin** `script.folding_margin`
+  Parameters: `{on?: bool} (default: toggle) the narrow margin beside the line numbers with a box on the first line of every foldable block; off, the code takes its width; kept with the preferences`
+- **Toggle Fold** `script.fold_toggle`
+  Parameters: `{line?: 1-based line (default: the first line)} folds or unfolds the innermost foldable block ({ } over more than one line, /* */, or [ ]) holding that line of the one kept frame script at that keyframe (default: the keyframe being edited), at the caret's line in the editor; changes the view only, never the script → {start, end, folded, folds}`
+- **Toggle All Folds** `script.fold_all`
+  Parameters: `{fold?: bool} folds every foldable block in the one kept frame script at that keyframe, or unfolds them all when false; left out, turns them all over; changes the view only, never the script → {folded, folded_blocks, folds}`
 
 ## Insert
 
