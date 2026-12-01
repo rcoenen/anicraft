@@ -655,7 +655,7 @@ fn choose_text(app: &mut App, ui: &mut egui::Ui, action: crate::actions_panel::T
 /// registers (line numbers, wrapping, formatting, pinning, hints). Returns how many it drew.
 fn script_view_menu(app: &mut App, ui: &mut egui::Ui) -> usize {
     let mut n = 0;
-    for id in ["script.line_numbers", "script.word_wrap", "script.invisible_characters", "script.format", "script.pin", "script.code_hints"] {
+    for id in ["script.line_numbers", "script.word_wrap", "script.invisibles", "script.folding_margin", "script.fold_toggle", "script.fold_all", "script.format", "script.pin", "script.unpin", "script.unpin_all", "script.code_hints"] {
         if anicraft_engine::find_command(id).is_some() {
             cmd_item(app, ui, id);
             n += 1;

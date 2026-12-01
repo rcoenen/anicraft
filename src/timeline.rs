@@ -1530,9 +1530,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             for id in ["timeline.cut_frames", "timeline.copy_frames", "timeline.paste_frames"] {
                 menus::cmd_item(app, ui, id);
             }
-            // The keyframe's script, where the frame is (#733): the Actions panel.
-            ui.separator();
-            menus::panel_item(app, ui, crate::dock::Panel::Actions);
             ui.separator();
             let here = app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame));
             if here.is_some_and(|k| k.motion.is_some()) {
@@ -1552,6 +1549,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     join_motion(app, join);
                     ui.close();
                 }
+                // The keyframe's script, at the bottom of the frame menu (#733).
+                ui.separator();
+                menus::panel_item(app, ui, crate::dock::Panel::Actions);
                 return;
             }
             let tween = here.and_then(|k| k.tween.clone());
@@ -1577,6 +1577,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     menus::cmd_item(app, ui, "timeline.create_shape_tween");
                 }
             }
+            // The keyframe's script, at the bottom of the frame menu (#733).
+            ui.separator();
+            menus::panel_item(app, ui, crate::dock::Panel::Actions);
         });
         painter.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, T.separator));
     }
