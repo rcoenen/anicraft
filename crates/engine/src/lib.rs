@@ -46,6 +46,7 @@ pub mod cmds_desktop;
 pub mod cmds_template;
 mod cmds_recovery;
 mod cmds_script;
+pub mod script_settings;
 pub mod cmds_plugin;
 mod cmds_scene;
 pub mod cmds_sound;
@@ -422,6 +423,9 @@ pub struct Session {
     /// Whether the rulers, grid and guides show and snap (ADR 0076): the editor's, not the
     /// document's.
     pub aids: ViewAids,
+    /// How the script editor looks and types (#731): the reader's, not the document's. The
+    /// desktop app keeps them with its preferences; the document never holds them.
+    pub script_editor: script_settings::ScriptSettings,
     /// The style new text gets (the last one used).
     pub text_style: cmds_text::TextStyle,
     history: History,
@@ -591,6 +595,7 @@ impl Session {
             imported: None,
             style: ToolStyle::default(),
             aids: ViewAids::default(),
+            script_editor: script_settings::ScriptSettings::default(),
             text_style: cmds_text::TextStyle::default(),
             history: History::default(),
             gesture: None,

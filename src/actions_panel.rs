@@ -331,7 +331,7 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
     // The code takes the height left, less the readout under it.
     let room = ui.available_height();
     let width = ui.available_width();
-    let mut editor = |ui: &mut egui::Ui| CodeEditor::new(editor_id, &mut edited).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).rows(12).show(ui).changed();
+    let mut editor = |ui: &mut egui::Ui| CodeEditor::new(editor_id, &mut edited).settings(&app.s.script_editor).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).rows(12).show(ui).changed();
     let changed = if room.is_finite() { ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui)).inner } else { editor(ui) };
     // The caret, where egui keeps it for this editor.
     let at = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).and_then(|st| st.cursor.char_range()).map_or(0, |r| r.primary.index.into());

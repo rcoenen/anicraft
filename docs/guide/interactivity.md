@@ -183,6 +183,23 @@ Above the code, the panel says either **Runs in Test Movie and the HTML canvas e
 **Doesn't run** with each problem, its line and its column. Click a problem to put the cursor
 there; lines with problems are marked by their numbers.
 
+### How the editor looks
+
+**Preferences › Code Editor** sets the editor's look and typing. The font is a monospaced family
+installed on your computer or the bundled one, at a size from 8 to 32 points; tabs show as 1 to 16
+spaces. The six colours of the code — text, background, keywords, comments, built-in names and
+strings — each start at **Theme default**, which follows the theme you chose, so every theme
+applies; a colour you pick is the editor's own, and the button beside it puts that role back to
+the theme's. Close brackets and quotes, keep the indentation on Return, and suggest names as you
+type each have a switch; the editor follows them as those aids land.
+
+Format Code's options are there too: whether a block's opening brace stays on the head line or
+moves to one of its own, whether chained calls are broken onto new lines, whether arrays keep the
+indentation they were written with, and whether `if`, `for` and `while` keep a space before their
+bracket. The sample under the options redraws as each one changes, in the font and colours you
+chose. **Reset to Defaults** puts the whole section back as it came. The same settings are read
+and changed without the window through `script.settings_get` and `script.settings_set`.
+
 ### What runs
 
 * **Timeline control**: `stop()`, `play()`, `gotoAndPlay` and `gotoAndStop` by frame or label

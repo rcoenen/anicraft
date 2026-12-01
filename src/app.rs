@@ -841,6 +841,8 @@ impl App {
         session.filter_presets.restore_hidden(&prefs.filter_presets_hidden);
         // Whether rulers, grid and guides show and snap carries over between sessions (ADR 0076).
         session.aids = prefs.aids;
+        // The script editor's font, colours, aids and format options (#731).
+        session.script_editor = prefs.script_editor.clone();
         // The editor draws as Animate does: merge drawing, until Object Drawing (J) is switched on.
         session.style.object_drawing = false;
         let mut app = App {
@@ -1187,7 +1189,7 @@ impl App {
         ctx.set_zoom_factor(self.prefs.ui_scale);
         self.apply_theme(ctx);
         self.refresh_keymap();
-        let wants_system = [&self.prefs.ui_font, &self.prefs.data_font].iter().any(|f| matches!(f, prefs::FontChoice::System(_)));
+        let wants_system = [&self.prefs.ui_font, &self.prefs.data_font].iter().any(|f| matches!(f, prefs::FontChoice::System(_))) || self.prefs.script_editor.font.is_some();
         if wants_system && self.system_fonts.is_none() {
             self.scan_system_fonts();
         }
@@ -1200,6 +1202,8 @@ impl App {
         let sys = self.system_fonts.clone();
         let ui_font = load(&self.prefs.ui_font, sys.as_deref());
         let data_font = load(&self.prefs.data_font, sys.as_deref());
+        // The script editor's own family (#731): the reader's choice, or the bundled monospace.
+        let script_font = self.prefs.script_editor.font.as_ref().and_then(|name| sys.as_deref().and_then(|s| s.regular(name).map(|(b, i)| (name.clone(), b, i))));
         if sys.is_some() {
             let missing: Vec<String> = [(&self.prefs.ui_font, ui_font.is_some()), (&self.prefs.data_font, data_font.is_some())]
                 .into_iter()
@@ -1211,8 +1215,11 @@ impl App {
             for name in missing {
                 self.status_err(tr!("Font “{name}” is not installed; using the bundled font", name = name));
             }
+            if let Some(name) = self.prefs.script_editor.font.as_ref().filter(|_| script_font.is_none()) {
+                self.status_err(tr!("Font “{name}” for the script editor is not installed; using the bundled font", name = name));
+            }
         }
-        theme::install_fonts(ctx, ui_font.as_ref(), data_font.as_ref(), &self.font_fallback.faces);
+        theme::install_fonts(ctx, ui_font.as_ref(), data_font.as_ref(), script_font.as_ref(), &self.font_fallback.faces);
         self.glyph_check = true;
     }
 
@@ -1407,6 +1414,8 @@ impl App {
             return;
         }
         self.prefs = p;
+        // The script editor draws with the settings as they are now (#731).
+        self.s.script_editor = self.prefs.script_editor.clone();
         self.apply_prefs(ctx);
         if self.shot.is_none()
             && let Err(e) = self.prefs.save()
@@ -5158,6 +5167,8 @@ impl App {
         crate::brush_panel::sync(self);
         crate::panels::sync_filter_presets(self);
         crate::rulers::sync(self);
+        // A script editor setting changed by a command (#731): into the preferences.
+        crate::script_settings_ui::sync(self, &ctx);
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         crate::brushtool::sync(self, pointer_down);
         // A browser asks before leaving a page with unsaved work (its close guard).

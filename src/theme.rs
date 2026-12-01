@@ -787,7 +787,7 @@ fn depth(y: i8, blur: u8, alpha: u8) -> Shadow {
 
 /// Fonts and the look, at start-up.
 pub fn apply(ctx: &egui::Context) {
-    install_fonts(ctx, None, None, &[]);
+    install_fonts(ctx, None, None, None, &[]);
     apply_palette(ctx, Palette::Graphite);
 }
 
@@ -987,13 +987,26 @@ pub fn font_summary() -> String {
 /// A user-chosen system font: family name, file bytes, face index.
 pub type UserFont = (String, Vec<u8>, u32);
 
+/// The family the script editor draws in (#731): the bundled monospace, or the reader's chosen
+/// family at the front of it, installed by [`install_fonts`].
+pub const CODE_FONT_FAMILY: &str = "anicraft-script-code";
+
+/// The script editor's font at `size` points, in the reader's chosen family when there is one.
+pub fn code_font(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(CODE_FONT_FAMILY.into()))
+}
+
 /// Installs the UI typefaces (ADR 0005). Order in each family: the user's system font (from
 /// Preferences), then the craft-fonts pair (when embedded at build time), then egui's bundled
 /// fonts, which stay as fallbacks for glyph coverage, then Noto Sans Georgian / Hebrew (when
 /// embedded) for the scripts none of them has, then `fallbacks`: faces of this computer for
 /// scripts none of the above has (Japanese, Chinese, Korean, Arabic…; `font_fallback`, #482).
 /// Being last, they change nothing that drew before.
-pub fn install_fonts(ctx: &egui::Context, ui_font: Option<&UserFont>, data_font: Option<&UserFont>, fallbacks: &[UserFont]) {
+///
+/// `script_font` is the reader's chosen script-editor family (#731): it goes at the front of the
+/// editor's own family ([`code_font`]), whose rest is the monospace stack, so the editor keeps
+/// every glyph it drew before.
+pub fn install_fonts(ctx: &egui::Context, ui_font: Option<&UserFont>, data_font: Option<&UserFont>, script_font: Option<&UserFont>, fallbacks: &[UserFont]) {
     use egui::{FontData, FontDefinitions, FontFamily};
     use std::sync::Arc;
     let mut defs = FontDefinitions::default();
@@ -1029,6 +1042,17 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: Option<&UserFont>, data_font:
             defs.families.entry(family).or_default().insert(0, key);
         }
     }
+    // The script editor's family: the reader's chosen face, then the same monospace stack the
+    // rest of the app draws code with (so a theme, a fallback font and every glyph still apply).
+    let mut code = defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
+    if let Some((name, bytes, index)) = script_font {
+        let key = format!("script:{name}");
+        let mut data = FontData::from_owned(bytes.clone());
+        data.index = *index;
+        defs.font_data.insert(key.clone(), Arc::new(data));
+        code.insert(0, key);
+    }
+    defs.families.insert(FontFamily::Name(CODE_FONT_FAMILY.into()), code);
     ctx.set_fonts(defs);
 }
 
@@ -1092,6 +1116,11 @@ pub fn color(t: Type) -> Color32 {
         Type::Label | Type::DataSmall => T.text_dim,
         Type::Caption | Type::Key => T.text_faint,
     }
+}
+
+/// An sRGB colour as the three bytes a preference keeps (#731).
+pub fn srgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
 }
 
 /// A menu title with its access key underlined (ADR 0064), as Windows and Linux show it while

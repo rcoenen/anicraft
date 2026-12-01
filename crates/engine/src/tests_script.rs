@@ -436,3 +436,83 @@ fn fields_embed_glyph_outlines_in_the_html_export() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+
+/// Script editor settings (#731): read and changed through the registry, bounded, with colours
+/// that reset to the theme's and a reset to defaults; never in the document or in undo.
+#[test]
+fn script_editor_settings_are_read_and_changed_through_commands() {
+    use crate::script_settings::{BraceStyle, ScriptSettings};
+    let mut s = Session::new(sample::interactive());
+    let before = s.doc.clone();
+    let run = |s: &mut Session, p: Value| s.execute("script.settings_set", &p).unwrap_or_else(|e| panic!("script.settings_set {p}: {e}"));
+    let get = |s: &mut Session| s.execute("script.settings_get", &json!({})).unwrap();
+    // The defaults the issue asks for.
+    let v = get(&mut s);
+    assert_eq!(v["font"], Value::Null);
+    assert_eq!(v["font_size"].as_f64(), Some(12.0));
+    assert_eq!(v["tab_width"].as_u64(), Some(4));
+    assert_eq!(v["colours"], json!({"text": null, "background": null, "keywords": null, "comments": null, "builtins": null, "strings": null}));
+    assert_eq!((v["auto_close"].as_bool(), v["auto_indent"].as_bool(), v["code_hints"].as_bool()), (Some(true), Some(true), Some(true)));
+    assert_eq!((v["brace_style"].as_str(), v["break_chained_calls"].as_bool(), v["keep_array_indentation"].as_bool(), v["space_after_keywords"].as_bool()), (Some("same_line"), Some(false), Some(false), Some(true)));
+    // Each field, as a command sets it; the set returns exactly what get does.
+    let v = run(&mut s, json!({
+        "font": "Menlo", "font_size": 15, "tab_width": 2,
+        "colours": {"text": "#112233", "background": "#0a0b0c", "keywords": "#AA00BB", "comments": "#010203", "builtins": "#040506", "strings": "#070809"},
+        "auto_close": false, "auto_indent": false, "code_hints": false,
+        "brace_style": "new_line", "break_chained_calls": true, "keep_array_indentation": true, "space_after_keywords": false,
+    }));
+    assert_eq!(v, get(&mut s));
+    assert_eq!((v["font"].as_str(), v["font_size"].as_f64(), v["tab_width"].as_u64()), (Some("Menlo"), Some(15.0), Some(2)));
+    assert_eq!(v["colours"]["keywords"], "#aa00bb", "a colour goes out in lower-case hex");
+    assert_eq!((v["auto_close"].as_bool(), v["auto_indent"].as_bool(), v["code_hints"].as_bool()), (Some(false), Some(false), Some(false)));
+    assert_eq!((v["brace_style"].as_str(), v["break_chained_calls"].as_bool(), v["keep_array_indentation"].as_bool(), v["space_after_keywords"].as_bool()), (Some("new_line"), Some(true), Some(true), Some(false)));
+    // `null` and `""` give a colour role back to the theme; the others stay.
+    let v = run(&mut s, json!({"colours": {"keywords": null, "strings": ""}}));
+    assert_eq!((v["colours"]["keywords"].clone(), v["colours"]["strings"].clone()), (Value::Null, Value::Null));
+    assert_eq!(v["colours"]["text"], "#112233");
+    // Out-of-range numbers are clamped into the settings' bounds.
+    let v = run(&mut s, json!({"font_size": 1e6, "tab_width": 0}));
+    assert_eq!((v["font_size"].as_f64(), v["tab_width"].as_u64()), (Some(32.0), Some(1)));
+    let v = run(&mut s, json!({"font_size": -4, "tab_width": 99}));
+    assert_eq!((v["font_size"].as_f64(), v["tab_width"].as_u64()), (Some(8.0), Some(16)));
+    // Values that are not settings are refused whole: nothing of one is taken.
+    let kept = get(&mut s);
+    for bad in [
+        json!({"font_size": "big"}),
+        json!({"font_size": null, "tab_width": "four"}),
+        json!({"font": 7}),
+        json!({"font": "a".repeat(200)}),
+        json!({"font": "bad\nname"}),
+        json!({"tab_width": -1}),
+        json!({"tab_width": 4.5}),
+        json!({"colours": {"text": "red"}}),
+        json!({"colours": {"text": "#12345"}}),
+        json!({"colours": {"numbers": "#123456"}}),
+        json!({"colours": "warm"}),
+        json!({"auto_close": "yes"}),
+        json!({"brace_style": "K&R"}),
+        json!({"brace_style": 7}),
+        json!({"reset": true, "brace_style": "wrong"}),
+        json!([]),
+        json!("x"),
+    ] {
+        assert!(s.execute("script.settings_set", &bad).is_err(), "accepted {bad}");
+        assert_eq!(get(&mut s), kept, "a refused setting changed the others: {bad}");
+    }
+    // Reset: every script editor setting back to its default, in one call.
+    let v = run(&mut s, json!({"reset": true}));
+    assert_eq!(v, ScriptSettings::default().to_json());
+    assert_eq!(v["font"], Value::Null);
+    assert_eq!(v["colours"]["keywords"], Value::Null);
+    // It is a view preference: never in the document, never an undo step.
+    assert!(s.doc == before);
+    assert_eq!(s.undo_label(), None);
+    // Plug-ins may read it; how the editor looks is the reader's, not a plug-in's.
+    assert!(crate::cmds_plugin::plugin_may_call("script.settings_get").is_ok());
+    assert!(crate::cmds_plugin::plugin_may_call("script.settings_set").is_err());
+    // The brace style names both layouts, round-tripping each.
+    for style in BraceStyle::ALL {
+        let v = run(&mut s, json!({"brace_style": style.key()}));
+        assert_eq!(v["brace_style"].as_str(), Some(style.key()));
+    }
+}

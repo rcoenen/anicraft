@@ -45,19 +45,19 @@ AniCraft is an independent, open-source project, and is not affiliated with or e
 | Filters and blends | 6 | 1 | 1 | 0 |
 | Sound | 10 | 3 | 4 | 0 |
 | Video | 2 | 2 | 2 | 2 |
-| Interactivity and scripting | 7 | 4 | 5 | 3 |
+| Interactivity and scripting | 7 | 5 | 5 | 3 |
 | Publishing and export | 11 | 2 | 3 | 7 |
 | Import formats | 6 | 3 | 6 | 2 |
 | Assets and sharing | 4 | 1 | 2 | 4 |
 | Accessibility | 4 | 2 | 1 | 0 |
 | Preferences and shortcuts | 6 | 2 | 0 | 1 |
 | Automation | 4 | 2 | 1 | 1 |
-| **All** | **204** | **55** | **63** | **27** |
+| **All** | **204** | **56** | **63** | **27** |
 
 The counts are of the rows below, so they weigh a small feature like a large one. The backlog,
 not this table, says what matters most.
 
-**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 2 yes, 0 no (window 0, os 0, engine-gap 0), 0 partial, 347 unknown.**
+**Headless ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): 3 yes, 0 no (window 0, os 0, engine-gap 0), 0 partial, 347 unknown.**
 The **Headless** column at the end of each table says whether `anicraft-cli` and its MCP server (`anicraft-cli mcp`) can do the feature without the desktop window. An empty cell is `unknown`, the starting value. A row can be `yes` only when it cites a command id from the registry the CLI and the MCP server load (see the [command reference](guide/reference/commands.md)); no row is marked `yes` yet (a few rows already cite ids, such as `align.match_width`, and can be checked first), and `yes` is never written without one. A checked row that isn't reachable says `no (<reach>)` or `partial (<reach>)`, where the reach is `window` (needs the desktop window, a dialog or the pointer), `os` (needs an OS or online service the engine doesn't wrap) or `engine-gap` (could be a command, isn't one yet). A `partial` row's notes also say which part a headless client can do. Update the counts here when you mark rows.
 
 ## Workspace and panels
@@ -390,6 +390,7 @@ The **Headless** column at the end of each table says whether `anicraft-cli` and
 | Feature | Status | Notes | Headless |
 |---|---|---|---|
 | Actions panel with a script editor, problems shown by line | **done** | [ADR 0024](adr/0024-frame-scripts-and-test-movie.md); [interactivity](guide/interactivity.md). The panel is the script tree and the code (location label, toolbar, line and column readout), with no Frame or Instance tabs, pickers or language row ([#748](https://github.com/storytold/anicraft/issues/748)). |
+| Script editor preferences: font and size, tab width, six syntax colours, typing aids and format options | **partial** | Preferences › Code Editor, kept with the app's preferences ([#731](https://github.com/storytold/anicraft/issues/731)); `script.settings_get` and `script.settings_set` reach them headless. The font, size, tab width and colours draw the editor now; the aids (#723, #726) and Format Code (#727) follow their own rows, and their settings are kept and previewed here in the meantime. | yes (`script.settings_get`, `script.settings_set`) |
 | Navigator tree of every script in the document (scenes, symbols, layer and frame; follows the timeline; keyboard tree) | **done** | Beside the editor in the Actions panel ([#719](https://github.com/storytold/anicraft/issues/719); [interactivity](guide/interactivity.md)). Symbols with scripts are listed whether or not they are placed. Keyframes holding an action list or a plug-in entry are listed too ([#748](https://github.com/storytold/anicraft/issues/748)); `script.list` lists scripts only. | yes (`script.list`, `find.goto`) |
 | Actions without writing code (a wizard) | **done** | **Runs** in Properties › Frame actions switches a keyframe to a list of actions (or a plug-in entry) and edits it; a button's, movie clip's or input text's events are lists in Properties › Events. |
 | Frame scripts: timeline control, events, properties, variables, functions, loops | **done** | [ADR 0052](adr/0052-actionscript-small-logic.md): a subset of ActionScript 3.0 that runs whole or not at all. |
