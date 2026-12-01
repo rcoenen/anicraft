@@ -18,11 +18,54 @@
 use crate::a11y::Named;
 use crate::app::App;
 use crate::code_editor::CodeEditor;
-use crate::icons::Icon;
-use crate::theme::{FORM_LABEL_DOCK, T, Type, font, form_row, text, with_type};
+use crate::icons::{self, Icon};
+use crate::theme::{FORM_LABEL_DOCK, T, TARGET, Type, font, form_row, text, with_type};
 use anicraft_engine::doc::actions::{Action, FrameRef, FrameScript, KINDS, Language, Property, Seg, SourceScript, Target};
 use anicraft_engine::doc::{Document, ElementKind, LayerId, LayerKind, SymbolId, SymbolKind, Timeline};
 use serde_json::{Value, json};
+
+/// A text-editing action of the script editor, from its right-click menu or the Edit menu (#733).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    SelectAll,
+}
+
+impl TextAction {
+    /// Shared by the editor's right-click menu and the Edit menu while it has the keyboard.
+    pub const ALL: [TextAction; 7] = [TextAction::Undo, TextAction::Redo, TextAction::Cut, TextAction::Copy, TextAction::Paste, TextAction::Delete, TextAction::SelectAll];
+
+    /// Its name in the interface language.
+    pub fn label(self) -> &'static str {
+        match self {
+            TextAction::Undo => tr!("Undo"),
+            TextAction::Redo => tr!("Redo"),
+            TextAction::Cut => tr!("Cut"),
+            TextAction::Copy => tr!("Copy"),
+            TextAction::Paste => tr!("Paste"),
+            TextAction::Delete => tr!("Delete"),
+            TextAction::SelectAll => tr!("Select All"),
+        }
+    }
+
+    /// The key it stands for, as the menu and tooltip show it.
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            TextAction::Undo => "Ctrl+Z",
+            TextAction::Redo => "Ctrl+Y",
+            TextAction::Cut => "Ctrl+X",
+            TextAction::Copy => "Ctrl+C",
+            TextAction::Paste => "Ctrl+V",
+            TextAction::Delete => "Delete",
+            TextAction::SelectAll => "Ctrl+A",
+        }
+    }
+}
 
 /// What the panel remembers (view state, not saved).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +94,8 @@ pub fn open(app: &mut App) {
 /// The panel's contents, wherever it is: the tree beside the editor, or above it in a narrow
 /// panel (ADR 0087).
 pub fn panel(app: &mut App, ui: &mut egui::Ui) {
+    let area = ui.max_rect();
+    let layer = ui.layer_id();
     let height = ui.available_height();
     if ui.available_width() >= NAVIGATOR_BESIDE {
         // A scroll area around the panel would leave the code no height to fill, so each side
@@ -70,6 +115,14 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     } else {
         // Too short for both: the panel scrolls, and the code has a height of its own.
         egui::ScrollArea::vertical().id_salt("act_narrow").auto_shrink([false, false]).show(ui, |ui| stacked(app, ui));
+    }
+    // Whether the keyboard is in this panel (#733), for the Edit and View menus. A menu it
+    // opened is on another layer and takes the focus: it keeps the flag until it closes.
+    let inside = ui.ctx().memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).is_some_and(|r| r.layer_id == layer && area.contains(r.rect.center()));
+    if inside {
+        app.script_focus = true;
+    } else if !ui.ctx().any_popup_open() {
+        app.script_focus = false;
     }
 }
 
@@ -163,22 +216,187 @@ fn is_kept(k: &anicraft_engine::doc::Keyframe) -> bool {
     matches!(k.script, Some(FrameScript::Source(_)))
 }
 
-/// The right side: the location label and the code, or what the keyframe runs instead when it
-/// holds an action list or a plug-in entry (changed in Properties).
+/// Where the editor side is: the location label above the code, a note when there is nothing to
+/// edit there, and the keyframe it shows when there is one.
+struct Located {
+    place: String,
+    note: Option<String>,
+    target: Option<FrameTarget>,
+}
+
+/// The right side: the location label and toolbar, then the code, or what the keyframe runs
+/// instead when it holds an action list or a plug-in entry (changed in Properties).
 fn editor_side(app: &mut App, ui: &mut egui::Ui) {
     // Where Enter in the tree and Alt+F9 move the keyboard: set again when the code is drawn.
     app.script_nav.editor = None;
     let doc = app.s.doc.clone();
-    let Some(t) = frame_target(app, ui, &doc) else { return };
-    let source = t.script.as_ref().and_then(FrameScript::source).cloned();
+    let Some(place) = located(app, &doc) else { return };
+    let source = place.target.as_ref().and_then(|t| t.script.as_ref()).and_then(FrameScript::source).cloned();
+    let holds = place.target.as_ref().map(|t| holds(app, t));
+    let shown = holds == Some(Holds::Script) && source.is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(text(Type::Heading, place.place));
+        ui.add_space(6.0);
+        toolbar(app, ui, shown);
+    });
+    if let Some(note) = place.note {
+        ui.label(text(Type::Caption, note));
+    }
+    let Some(t) = place.target else {
+        app.script_nav.edit = None;
+        return;
+    };
     if !t.runs {
         // Graphics, buttons and guides never run frame scripts; a kept one is still shown.
         ui.label(text(Type::Caption, tr!("Frames here don't run (graphic and button timelines, guide layers); the script is kept with the document.")));
     }
-    match holds(app, &t) {
+    match holds.unwrap_or(Holds::Script) {
         Holds::Script => script_view(app, ui, &t, source.as_ref()),
-        kind => not_code(ui, &t, kind),
+        kind => {
+            app.script_nav.edit = None;
+            not_code(ui, &t, kind);
+        }
     }
+}
+
+/// The script editor's toolbar (#733): its buttons, left to right, behind the location label.
+/// Each calls its registered command when the build has one, and says why it can't when it
+/// hasn't (`Pin Script` and the rest light up as soon as the command is registered). With no
+/// script shown they are all dimmed.
+fn toolbar(app: &mut App, ui: &mut egui::Ui, shown: bool) {
+    // The buttons are full-size targets with no gap between them, so six of them fit a narrow
+    // dock (they wrap in a narrower one).
+    ui.spacing_mut().item_spacing.x = 0.0;
+    // Pin Script: the tab that stays while the timeline moves elsewhere.
+    match command(&["script.pin"]) {
+        Some(id) if shown => {
+            let r = tool_button(ui, tr!("Pin Script"), tr!("Keep this script open in the panel while you work elsewhere"), true, Icon::PinScript);
+            if r.clicked() {
+                app.invoke(id);
+            }
+            r
+        }
+        Some(_) => tool_button(ui, tr!("Pin Script"), tr!("Show a script to pin it"), false, Icon::PinScript),
+        None => tool_button(ui, tr!("Pin Script"), tr!("Pinning scripts isn't built in this version yet"), false, Icon::PinScript),
+    };
+    // Insert Instance Path.
+    match command(&["script.insert_instance_path", "script.instance_path"]) {
+        Some(id) if shown => {
+            let r = tool_button(ui, tr!("Insert Instance Path"), tr!("Insert the path of a named instance on this timeline"), true, Icon::InstancePath);
+            if r.clicked() {
+                app.invoke(id);
+            }
+            r
+        }
+        Some(_) => tool_button(ui, tr!("Insert Instance Path"), tr!("Show a script to insert into it"), false, Icon::InstancePath),
+        None => tool_button(ui, tr!("Insert Instance Path"), tr!("Inserting instance paths isn't built in this version yet"), false, Icon::InstancePath),
+    };
+    // Code Snippets.
+    match command(&["snippets.list", "script.snippets"]) {
+        Some(id) if shown => {
+            let r = tool_button(ui, tr!("Code Snippets"), tr!("Open the snippets and insert one into the script"), true, Icon::Snippets);
+            if r.clicked() {
+                app.invoke(id);
+            }
+            r
+        }
+        Some(_) => tool_button(ui, tr!("Code Snippets"), tr!("Show a script to insert a snippet into"), false, Icon::Snippets),
+        None => tool_button(ui, tr!("Code Snippets"), tr!("The snippets panel isn't built in this version yet"), false, Icon::Snippets),
+    };
+    // Format Code.
+    match command(&["script.format"]) {
+        Some(id) if shown => {
+            let r = tool_button(ui, tr!("Format Code"), tr!("Format the whole script"), true, Icon::FormatCode);
+            if r.clicked() {
+                app.invoke(id);
+            }
+            r
+        }
+        Some(_) => tool_button(ui, tr!("Format Code"), tr!("Show a script to format it"), false, Icon::FormatCode),
+        None => tool_button(ui, tr!("Format Code"), tr!("Formatting code isn't built in this version yet"), false, Icon::FormatCode),
+    };
+    // Find in Script: the script's own find when there is one, else the document's Find and
+    // Replace, said plainly in the tooltip so it never passes for something it isn't.
+    match command(&["script.find_in", "script.find"]) {
+        Some(id) if shown => {
+            let r = tool_button(ui, tr!("Find in Script"), tr!("Find in this script"), true, Icon::FindInScript);
+            if r.clicked() {
+                app.invoke(id);
+            }
+            r
+        }
+        Some(_) => tool_button(ui, tr!("Find in Script"), tr!("Show a script to search it"), false, Icon::FindInScript),
+        None if shown && anicraft_engine::find_command("find.search").is_some() => {
+            let r = tool_button(ui, tr!("Find in Script"), tr!("Find in the document; finding inside the script isn't built yet"), true, Icon::FindInScript);
+            if r.clicked() {
+                app.invoke("find.search");
+            }
+            r
+        }
+        None => tool_button(ui, tr!("Find in Script"), tr!("Finding inside the script isn't built in this version yet"), false, Icon::FindInScript),
+    };
+    // Scripting Help: AniCraft's own guide, never a page outside the app.
+    let help = if shown { tr!("Open the guide to scripts and interactivity") } else { tr!("Show a script to ask about it") };
+    if tool_button(ui, tr!("Scripting Help"), help, shown, Icon::ScriptHelp).clicked() {
+        app.open_help("interactivity.md#the-actions-panel");
+    }
+}
+
+/// The first of `ids` this build registers, as the command to run.
+fn command(ids: &[&'static str]) -> Option<&'static str> {
+    ids.iter().copied().find(|id| anicraft_engine::find_command(id).is_some())
+}
+
+/// One toolbar button: a full-size target around an icon, named for the screen reader and with
+/// its explanation on hover. A dimmed one keeps its name and says it is unavailable.
+fn tool_button(ui: &mut egui::Ui, name: impl Into<String>, tip: impl Into<String>, enabled: bool, icon: Icon) -> egui::Response {
+    let name = name.into();
+    let tip = tip.into();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(TARGET + 4.0, TARGET), if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let hovered = enabled && resp.hovered();
+    ui.painter().rect_filled(rect, T.rc(), if hovered { T.header } else { egui::Color32::TRANSPARENT });
+    let colour = if !enabled {
+        T.text_faint
+    } else if hovered {
+        T.icon_hot
+    } else {
+        T.icon
+    };
+    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::vec2(16.0, 16.0)), icon, colour);
+    crate::a11y::control(ui, &resp, egui::accesskit::Role::Button, &name, None);
+    resp.on_hover_text(tip)
+}
+
+/// The location above the code: layer and frame, with the scene (when the movie has several)
+/// or the symbol when that isn't obvious; and a note when this frame has no keyframe to edit.
+fn located(app: &App, doc: &Document) -> Option<Located> {
+    let tl = app.s.timeline();
+    let layer = tl.layer(app.s.layer)?;
+    let frame = app.s.frame;
+    let k = layer.keyframe_at(frame);
+    let at_frame = k.map_or(frame, |k| k.start) + 1;
+    let owner = match app.s.editing_symbol() {
+        Some(id) => doc.symbol(id).map(|s| s.name.clone()),
+        None if doc.scenes.len() > 1 => doc.scenes.get(app.s.scene).map(|s| s.name.clone()),
+        None => None,
+    };
+    let place = match owner {
+        Some(o) => tr!("{owner} › {layer}:{frame}", owner = o.as_str(), layer = layer.name.as_str(), frame = at_frame),
+        None => tr!("{layer}:{frame}", layer = layer.name.as_str(), frame = at_frame),
+    };
+    let note = if layer.kind == LayerKind::Folder || (layer.kind == LayerKind::Guide && !k.is_some_and(is_kept)) {
+        Some(tr!("Folders and guide layers don't run actions. Pick another layer in the timeline.").to_string())
+    } else if k.is_none() {
+        let key = app.keymap.primary("timeline.insert_blank_keyframe").map(crate::platform::shortcut_label).unwrap_or_default();
+        Some(tr!("Frame {frame} is empty on this layer. Add a blank keyframe ({key}) to give it actions.", frame = frame + 1, key = key))
+    } else if k.is_some_and(|k| k.start != frame) {
+        let key = app.keymap.primary("timeline.insert_keyframe").map(crate::platform::shortcut_label).unwrap_or_default();
+        let keyframe = k.map_or(1, |k| k.start + 1);
+        Some(tr!("These run when the playhead enters frame {keyframe} (the keyframe). For frame {frame}, add a keyframe there ({key}).", keyframe = keyframe, frame = frame + 1, key = key))
+    } else {
+        None
+    };
+    Some(Located { place, note, target: keyframe(app, doc) })
 }
 
 /// What a keyframe holds, as the panel and Properties show it: an action list opened on it but
@@ -311,6 +529,17 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
     let mut edited = shown.clone();
     let editor_id = ui.make_persistent_id("act_script_editor");
     app.script_nav.editor = Some(editor_id);
+    // A text action from the editor's right-click menu or the Edit menu (#733), carried out
+    // before the editor is drawn so it looks like the pointer or keyboard did it.
+    if let Some(action) = app.script_nav.edit.take() {
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).unwrap_or_default();
+        let clipboard = crate::platform::clipboard_text();
+        if let Some(copied) = text_action(action, &mut edited, &mut state, clipboard.as_deref()) {
+            ui.ctx().copy_text(copied);
+        }
+        state.store(ui.ctx(), editor_id);
+        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+    }
     // Names it takes from other frames of its timeline that aren't there (ADR 0052).
     let links = match src.map(|s| s.compiled()) {
         Some(Ok(c)) if t.runs => {
@@ -331,54 +560,125 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
     // The code takes the height left, less the readout under it.
     let room = ui.available_height();
     let width = ui.available_width();
-    let mut editor = |ui: &mut egui::Ui| CodeEditor::new(editor_id, &mut edited).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).rows(12).show(ui).changed();
-    let changed = if room.is_finite() { ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui)).inner } else { editor(ui) };
+    let mut editor = |ui: &mut egui::Ui| {
+        let r = CodeEditor::new(editor_id, &mut edited).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).rows(12).show(ui);
+        r.context_menu(|ui| editor_menu(app, ui));
+        r
+    };
+    if room.is_finite() {
+        let _ = ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui));
+    } else {
+        let _ = editor(ui);
+    }
     // The caret, where egui keeps it for this editor.
     let at = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).and_then(|st| st.cursor.char_range()).map_or(0, |r| r.primary.index.into());
     let (line, column, total) = caret_position(&edited, at);
     ui.label(text(Type::Data, tr!("Line {line} of {total}, Col {col}", line = line, total = total, col = column)).color(T.text_dim));
-    if changed && edited != shown {
+    if edited != shown {
         let mut p = t.base.clone();
         p["text"] = json!(edited);
         run(app, true, tr_noop!("Edit script"), "script.set", p);
     }
 }
 
-/// The keyframe the panel shows (the timeline being edited, its active layer and the keyframe
-/// the playhead is in), under a short location label; or `None` when there is none, with the
-/// reason shown in the code's place.
-fn frame_target(app: &mut App, ui: &mut egui::Ui, doc: &Document) -> Option<FrameTarget> {
-    let tl = app.s.timeline();
-    let layer = tl.layer(app.s.layer)?;
-    let frame = app.s.frame;
-    let k = layer.keyframe_at(frame);
-    // The location: layer and frame, with the scene (when the movie has several) or the symbol
-    // when that isn't obvious.
-    let at_frame = k.map_or(frame, |k| k.start) + 1;
-    let owner = match app.s.editing_symbol() {
-        Some(id) => doc.symbol(id).map(|s| s.name.clone()),
-        None if doc.scenes.len() > 1 => doc.scenes.get(app.s.scene).map(|s| s.name.clone()),
-        None => None,
-    };
-    let place = match owner {
-        Some(o) => tr!("{owner} › {layer}:{frame}", owner = o.as_str(), layer = layer.name.as_str(), frame = at_frame),
-        None => tr!("{layer}:{frame}", layer = layer.name.as_str(), frame = at_frame),
-    };
-    ui.label(text(Type::Heading, place));
-    if layer.kind == LayerKind::Folder || (layer.kind == LayerKind::Guide && !k.is_some_and(is_kept)) {
-        ui.label(text(Type::Caption, tr!("Folders and guide layers don't run actions. Pick another layer in the timeline.")));
-        return None;
+/// The code editor's right-click menu (#733): the text-editing commands always, and the
+/// commands that need the rest of the script-editor work disabled until it is in the build,
+/// saying why on hover rather than disappearing.
+fn editor_menu(app: &mut App, ui: &mut egui::Ui) {
+    ui.set_min_width(220.0);
+    for action in TextAction::ALL {
+        if text_item(ui, action) {
+            app.script_nav.edit = Some(action);
+            ui.close();
+        }
     }
-    let Some(k) = k else {
-        let key = app.keymap.primary("timeline.insert_blank_keyframe").map(crate::platform::shortcut_label).unwrap_or_default();
-        ui.label(text(Type::Caption, tr!("Frame {frame} is empty on this layer. Add a blank keyframe ({key}) to give it actions.", frame = frame + 1, key = key)));
-        return None;
-    };
-    if k.start != frame {
-        let key = app.keymap.primary("timeline.insert_keyframe").map(crate::platform::shortcut_label).unwrap_or_default();
-        ui.label(text(Type::Caption, tr!("These run when the playhead enters frame {keyframe} (the keyframe). For frame {frame}, add a keyframe there ({key}).", keyframe = k.start + 1, frame = frame + 1, key = key)));
+    ui.separator();
+    let extras: [(&str, &[&str]); 4] = [
+        (tr_noop!("Comment / Uncomment"), &["script.toggle_comment", "script.comment", "script.uncomment"]),
+        (tr_noop!("Format Code"), &["script.format"]),
+        (tr_noop!("Toggle Fold"), &["script.toggle_fold", "script.fold"]),
+        (tr_noop!("Fold All"), &["script.fold_all", "script.unfold_all"]),
+    ];
+    for (label, ids) in extras {
+        match command(ids) {
+            Some(id) => crate::menus::cmd_item(app, ui, id),
+            None => {
+                ui.add_enabled(false, egui::Button::new(crate::i18n::t(label))).on_disabled_hover_text(tr!("Not built in this version yet"));
+            }
+        }
     }
-    keyframe(app, doc)
+}
+
+/// One text action as a menu button, with its key.
+fn text_item(ui: &mut egui::Ui, action: TextAction) -> bool {
+    ui.add(egui::Button::new(action.label()).shortcut_text(text(Type::Key, crate::platform::shortcut_label(action.shortcut())))).clicked()
+}
+
+/// Carries out `action` on `text` and its caret (`state`). Returns the text to put on the
+/// clipboard, for Copy and Cut. `clipboard`: what Paste inserts.
+pub(crate) fn text_action(action: TextAction, text: &mut String, state: &mut egui::text_edit::TextEditState, clipboard: Option<&str>) -> Option<String> {
+    let count = text.chars().count();
+    let range = state.cursor.char_range().unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(count)));
+    let chars = range.as_sorted_char_range();
+    let (start, end) = (chars.start.0.min(count), chars.end.0.min(count));
+    let slice = |text: &str| text.chars().skip(start).take(end - start).collect::<String>();
+    let set_caret = |state: &mut egui::text_edit::TextEditState, at: usize| state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
+    match action {
+        TextAction::SelectAll => {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
+            None
+        }
+        TextAction::Copy => {
+            let selected = slice(text);
+            (!selected.is_empty()).then_some(selected)
+        }
+        TextAction::Cut => {
+            let selected = slice(text);
+            if selected.is_empty() {
+                return None;
+            }
+            remove_range(text, start, end);
+            set_caret(state, start);
+            Some(selected)
+        }
+        TextAction::Paste => {
+            let paste = clipboard.unwrap_or("");
+            splice(text, start, end, paste);
+            set_caret(state, start + paste.chars().count());
+            None
+        }
+        TextAction::Delete => {
+            remove_range(text, start, end);
+            set_caret(state, start);
+            None
+        }
+        TextAction::Undo | TextAction::Redo => {
+            let current = (range, text.clone());
+            let mut undoer = state.undoer();
+            let next = if action == TextAction::Undo { undoer.undo(&current) } else { undoer.redo(&current) }.cloned();
+            state.set_undoer(undoer);
+            if let Some((at, previous)) = next {
+                *text = previous;
+                state.cursor.set_char_range(Some(at));
+            }
+            None
+        }
+    }
+}
+
+/// Replaces characters `start..end` (in characters) with `with`.
+fn splice(text: &mut String, start: usize, end: usize, with: &str) {
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(b, _)| b);
+    let (a, b) = (at(start), at(end));
+    let mut out = String::with_capacity(text.len() + with.len());
+    out.push_str(&text[..a]);
+    out.push_str(with);
+    out.push_str(&text[b..]);
+    *text = out;
+}
+
+fn remove_range(text: &mut String, start: usize, end: usize) {
+    splice(text, start, end, "");
 }
 
 /// The keyframe under the playhead on the active layer of the timeline being edited, as the

@@ -42,6 +42,18 @@ timeline, or a row in the tree. There are no pickers to choose a timeline or a k
 script language isn't set here: it is the document's, changed in **Properties › Document** or
 in **Publish Settings**. In a narrow panel the tree sits above the code.
 
+Above the code, the toolbar shows where the script is and puts its commands one click away:
+**Pin Script** (keep the script open while the timeline moves elsewhere), **Insert Instance
+Path**, **Code Snippets**, **Format Code**, **Find in Script** and **Scripting Help** (AniCraft's
+own guide, opened at this chapter). A button is dimmed when there is no script to act on, and its
+tooltip says when that part of the script editor isn't built into this version yet. Right-click
+the code for **Select All**, **Undo**, **Redo**, **Cut**, **Copy**, **Paste** and **Delete**, and
+for **Comment / Uncomment**, **Format Code**, **Toggle Fold** and **Fold All** where they are
+available. While the code has the keyboard, **Edit** shows these text commands and **View** shows
+the script's view commands; both go back to the stage's when the keyboard moves to the stage or
+another panel. **Tab** walks the tree, the toolbar left to right and the code, and **Alt+F9**
+moves between the tree and the code.
+
 What a button or movie clip does on events is in **Properties**, not in this panel (see
 [Events on a button or movie clip](#events-on-a-button-or-movie-clip)).
 

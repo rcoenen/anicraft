@@ -98,6 +98,9 @@ pub struct View {
     hop: bool,
     /// The editor's id as the panel last drew it: where Enter and Alt+F9 move focus.
     pub editor: Option<Id>,
+    /// A text-editing action asked for elsewhere (the editor's right-click menu, the Edit
+    /// menu while the editor has the keyboard): the panel carries it out when it next draws.
+    pub edit: Option<crate::actions_panel::TextAction>,
 }
 
 /// What a keyframe holds that is worth a row: script text a person wrote, a list with an action

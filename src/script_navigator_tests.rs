@@ -137,7 +137,7 @@ fn rows_follow_layer_names_labels_scenes_and_scripts() {
 
 pub(crate) struct Ui {
     pub(crate) app: App,
-    ctx: egui::Context,
+    pub(crate) ctx: egui::Context,
     /// The accessibility tree of the last frame.
     pub(crate) nodes: HashMap<NodeId, Node>,
     pub(crate) focus: Option<NodeId>,

@@ -633,6 +633,9 @@ pub struct App {
     pub actions: crate::actions_panel::State,
     /// The script navigator beside the script editor (#719).
     pub script_nav: crate::script_navigator::View,
+    /// Whether the script editor had the keyboard: its Edit and View menu commands stay at
+    /// hand while its menu is open, and the stage's menus come back when it doesn't (#733).
+    pub script_focus: bool,
     /// Control › Test Movie: the movie playing in its own window.
     pub test_movie: Option<crate::test_movie::TestMovie>,
     /// Edit Envelope: a keyframe sound's volume per channel, in its own window (ADR 0039).
@@ -975,6 +978,7 @@ impl App {
             explorer: Default::default(),
             actions: crate::actions_panel::State::default(),
             script_nav: Default::default(),
+            script_focus: false,
             test_movie: None,
             envelope: None,
             ease: None,
@@ -5148,6 +5152,12 @@ impl App {
 
         // A changed arrangement of the panels, into the preferences (ADR 0075).
         crate::dock_ui::save_when_settled(self, &ctx);
+        // Who the Edit and View menus are for (#733): the script editor while it has the
+        // keyboard (the Actions panel says so as it draws; a menu it opened keeps it). Closed,
+        // the stage's menus are back.
+        if !self.panel_visible(crate::dock::Panel::Actions) {
+            self.script_focus = false;
+        }
         // After this frame's edits: start a recovery copy when one is due (off this thread).
         autosave::tick(self, &ctx);
         // The graphics driver's trouble: autosave at once, or close to open again (ADR 0092).

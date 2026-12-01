@@ -1530,6 +1530,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             for id in ["timeline.cut_frames", "timeline.copy_frames", "timeline.paste_frames"] {
                 menus::cmd_item(app, ui, id);
             }
+            // The keyframe's script, where the frame is (#733): the Actions panel.
+            ui.separator();
+            menus::panel_item(app, ui, crate::dock::Panel::Actions);
             ui.separator();
             let here = app.s.active_layer().and_then(|l| l.keyframe_at(app.s.frame));
             if here.is_some_and(|k| k.motion.is_some()) {

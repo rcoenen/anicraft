@@ -9,7 +9,7 @@ use anicraft_engine::Session;
 use anicraft_engine::doc::actions::{ButtonEvent, FrameScript};
 use anicraft_engine::doc::{ElementKind, sample};
 use egui::accesskit::{Action, NodeId};
-use egui::Event;
+use egui::{Event, Key, Modifiers};
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -26,6 +26,39 @@ impl Ui {
     /// The control (or text) named exactly `name`.
     fn find(&self, name: &str) -> Option<NodeId> {
         self.nodes.iter().find(|(_, n)| n.label() == Some(name) || n.value() == Some(name)).map(|(id, _)| *id)
+    }
+
+    fn node(&self, name: &str) -> &egui::accesskit::Node {
+        let id = self.find(name).unwrap_or_else(|| panic!("nothing named {name:?} on screen: {:?}", self.texts()));
+        &self.nodes[&id]
+    }
+
+    /// Where a named node is drawn.
+    fn bounds(&self, name: &str) -> egui::Rect {
+        let r = self.node(name).bounds().unwrap_or_else(|| panic!("{name:?} has no bounds"));
+        egui::Rect::from_min_max(egui::pos2(r.x0 as f32, r.y0 as f32), egui::pos2(r.x1 as f32, r.y1 as f32))
+    }
+
+    /// The code editor's node.
+    fn editor_node(&self) -> NodeId {
+        self.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::MultilineTextInput && n.label() == Some("Frame script")).map(|(id, _)| *id).unwrap_or_else(|| panic!("no code editor: {:?}", self.texts()))
+    }
+
+    /// The menu item of a text action: its button is named with the label and its key.
+    fn text_item(&self, action: crate::actions_panel::TextAction) -> Option<NodeId> {
+        let name = format!("{} {}", action.label(), crate::platform::shortcut_label(action.shortcut()));
+        self.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(&name)).map(|(id, _)| *id)
+    }
+
+    /// A right-click on a node, as a person opens its context menu.
+    fn secondary_click(&mut self, id: NodeId) {
+        let r = self.nodes[&id].bounds().expect("the node is drawn");
+        let at = egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32);
+        self.frame(vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            self.frame(vec![Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+        self.settle();
     }
 
     fn click(&mut self, name: &str) {
@@ -274,3 +307,132 @@ fn an_input_texts_change_event_is_edited_in_properties() {
     assert_eq!(field(&ui), Some(0));
 }
 
+// ----- the script editor's toolbar and menus (#733) -----------------------------------------
+
+/// The toolbar's buttons, in the order they are drawn.
+const TOOLBAR: [&str; 6] = ["Pin Script", "Insert Instance Path", "Code Snippets", "Format Code", "Find in Script", "Scripting Help"];
+
+#[test]
+fn the_toolbar_sits_under_the_location_with_its_buttons_left_to_right() {
+    let (ui, _) = on_a_script();
+    assert!(ui.texts().iter().any(|t| t.starts_with("Scene 1 › ") && t.ends_with(":1")), "the location label is on the toolbar row: {:?}", ui.texts());
+    let lefts: Vec<f32> = TOOLBAR.iter().map(|n| ui.bounds(n).left()).collect();
+    assert!(lefts.windows(2).all(|w| w[0] < w[1]), "the buttons follow the visual order: {lefts:?}");
+}
+
+#[test]
+fn the_toolbar_is_dimmed_when_there_is_no_script_to_act_on() {
+    let (mut ui, top) = on_a_script();
+    assert!(!ui.node("Find in Script").is_disabled(), "a script is shown");
+    assert!(!ui.node("Scripting Help").is_disabled());
+    // An empty keyframe shows the editor empty, but there is no script yet.
+    ui.app.run("layer.select", json!({"layer": top}));
+    ui.app.run("timeline.goto", json!({"frame": 10}));
+    ui.app.run("timeline.insert_blank_keyframe", json!({}));
+    ui.settle();
+    for name in ["Find in Script", "Scripting Help", "Pin Script"] {
+        assert!(ui.node(name).is_disabled(), "{name} is dimmed on an empty keyframe");
+    }
+    // An action list has no code at all.
+    ui.app.run("timeline.goto", json!({"frame": 0}));
+    runs(&mut ui, "Action list");
+    for name in TOOLBAR {
+        assert!(ui.node(name).is_disabled(), "{name} is dimmed on an action list");
+    }
+}
+
+#[test]
+fn scripting_help_opens_the_built_in_guide_at_the_interactivity_page() {
+    let (mut ui, _) = on_a_script();
+    ui.click("Scripting Help");
+    assert_eq!(ui.app.help_opened.as_deref(), Some("interactivity.md#the-actions-panel"));
+}
+
+#[test]
+fn the_editors_right_click_menu_offers_the_text_commands_and_select_all_replaces_the_script() {
+    use crate::actions_panel::TextAction;
+    let (mut ui, top) = on_a_script();
+    ui.secondary_click(ui.editor_node());
+    for action in [TextAction::SelectAll, TextAction::Undo, TextAction::Redo, TextAction::Cut, TextAction::Copy, TextAction::Paste, TextAction::Delete] {
+        let id = ui.text_item(action).unwrap_or_else(|| panic!("the right-click menu offers {action:?}: {:?}", ui.texts()));
+        assert!(ui.nodes[&id].label().is_some_and(|l| l.starts_with(action.label())), "its name starts with what is drawn: {:?}", ui.nodes[&id].label());
+    }
+    for name in ["Comment / Uncomment", "Format Code", "Toggle Fold", "Fold All"] {
+        assert!(ui.has(name), "a command that needs more of the editor is shown, disabled: {name}");
+    }
+    // Select All, then typing replaces the whole script: the menu acts on the code, not the
+    // document's selection.
+    let select_all = ui.text_item(TextAction::SelectAll).expect("Select All");
+    ui.act(select_all, Action::Click);
+    ui.settle();
+    ui.frame(vec![Event::Text("play();".into())]);
+    ui.settle();
+    assert_eq!(ui.editor().as_deref(), Some("play();"));
+    assert!(matches!(ui.held(top, 0), Some(FrameScript::Source(s)) if s.text == "play();"), "{:?}", ui.held(top, 0));
+}
+
+#[test]
+fn a_frame_context_menu_in_the_timeline_opens_the_actions_panel() {
+    let (mut ui, _) = on_a_script();
+    ui.app.show_panel(crate::dock::Panel::Timeline);
+    ui.settle();
+    let (cells, x0, cell_w, scroll) = ui.ctx.data(|d| d.get_temp::<(egui::Rect, f32, f32, f32)>(egui::Id::unique("tl_geometry"))).expect("the timeline drew");
+    let at = egui::pos2(x0 + (0.0 - scroll) * cell_w + cell_w * 0.5, cells.center().y);
+    ui.frame(vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        ui.frame(vec![Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    ui.settle();
+    let item = ui
+        .nodes
+        .iter()
+        .find(|(_, n)| n.label() == Some("Actions") && n.role() == egui::accesskit::Role::Button && n.keyboard_shortcut() == Some("F9"))
+        .map(|(id, _)| *id)
+        .unwrap_or_else(|| panic!("no Actions item in the frame menu: {:?}", ui.texts()));
+    // Closed first, so the item has to open it.
+    ui.app.toggle_panel(crate::dock::Panel::Actions);
+    ui.settle();
+    assert!(!ui.app.panel_visible(crate::dock::Panel::Actions));
+    ui.act(item, Action::Click);
+    assert!(ui.app.panel_visible(crate::dock::Panel::Actions), "the frame menu opens the Actions panel");
+}
+
+#[test]
+fn f9_toggles_the_actions_panel() {
+    let mut ui = open_panel(movie());
+    assert!(ui.app.panel_visible(crate::dock::Panel::Actions));
+    ui.press(Key::F9, Modifiers::NONE);
+    assert!(!ui.app.panel_visible(crate::dock::Panel::Actions), "F9 closes it");
+    ui.press(Key::F9, Modifiers::NONE);
+    assert!(ui.app.panel_visible(crate::dock::Panel::Actions), "and opens it again");
+}
+
+#[test]
+fn the_edit_and_view_menus_are_the_editors_while_it_has_the_keyboard() {
+    let (mut ui, _) = on_a_script();
+    ui.act(ui.editor_node(), Action::Focus);
+    ui.settle();
+    assert!(ui.app.script_focus, "the editor's keyboard is the Actions panel's (focus {:?}, region {:?})", ui.ctx.memory(|m| m.focused()), crate::a11y::focused_region(&ui.ctx));
+    let stage = ui.nodes.iter().find(|(_, n)| n.role() == egui::accesskit::Role::Canvas && n.label().is_some_and(|l| l.starts_with("Stage"))).map(|(id, _)| *id).expect("the stage");
+    ui.act(stage, Action::Focus);
+    ui.settle();
+    assert!(!ui.app.script_focus, "the stage's menus come back when the keyboard leaves the editor");
+}
+
+#[test]
+fn text_actions_work_on_characters_not_bytes() {
+    use crate::actions_panel::{TextAction, text_action};
+    let mut state = egui::text_edit::TextEditState::default();
+    let mut text = "héllo".to_string();
+    assert_eq!(text_action(TextAction::SelectAll, &mut text, &mut state, None), None);
+    assert_eq!(text_action(TextAction::Copy, &mut text, &mut state, None).as_deref(), Some("héllo"));
+    text_action(TextAction::Delete, &mut text, &mut state, None);
+    assert_eq!(text, "");
+    text_action(TextAction::Paste, &mut text, &mut state, Some("stop();"));
+    assert_eq!(text, "stop();", "paste lands where the selection was");
+    // Cut takes the selection and hands it back for the clipboard.
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(4))));
+    assert_eq!(text_action(TextAction::Cut, &mut text, &mut state, None).as_deref(), Some("stop"));
+    assert_eq!(text, "();");
+    assert_eq!(state.cursor.char_range().map(|r| r.primary.index.0), Some(0), "the caret is where the cut began");
+}
