@@ -845,6 +845,8 @@ impl App {
         session.filter_presets.restore_hidden(&prefs.filter_presets_hidden);
         // Whether rulers, grid and guides show and snap carries over between sessions (ADR 0076).
         session.aids = prefs.aids;
+        // How the Actions panel's code editor shows (#725).
+        session.script_view = anicraft_engine::ScriptView { word_wrap: prefs.word_wrap, invisibles: prefs.invisibles, line_numbers: prefs.line_numbers };
         // The editor draws as Animate does: merge drawing, until Object Drawing (J) is switched on.
         session.style.object_drawing = false;
         let mut app = App {
@@ -1148,6 +1150,16 @@ impl App {
                 }
                 if id == "view.hide_edges" {
                     self.status_ok(if self.s.aids.hide_edges { tr!("Selection edges hidden") } else { tr!("Selection edges shown") });
+                }
+                // The script editor's view options say what they did (#725).
+                if id == "script.word_wrap" {
+                    self.status_ok(if self.s.script_view.word_wrap { tr!("Word wrap on") } else { tr!("Word wrap off") });
+                }
+                if id == "script.invisibles" {
+                    self.status_ok(if self.s.script_view.invisibles { tr!("Invisible characters shown") } else { tr!("Invisible characters hidden") });
+                }
+                if id == "script.line_numbers" {
+                    self.status_ok(if self.s.script_view.line_numbers { tr!("Line numbers shown") } else { tr!("Line numbers hidden") });
                 }
                 Some(v)
             }
@@ -5223,6 +5235,8 @@ impl App {
         crate::brush_panel::sync(self);
         crate::panels::sync_filter_presets(self);
         crate::rulers::sync(self);
+        // The script editor's view options, into the preferences too (#725).
+        crate::actions_panel::sync_view(self);
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         crate::brushtool::sync(self, pointer_down);
         // A browser asks before leaving a page with unsaved work (its close guard).

@@ -378,7 +378,21 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
     let room = ui.available_height();
     let width = ui.available_width();
     let scroll_to = app.actions.scroll_to.take();
-    let mut editor = |ui: &mut egui::Ui| CodeEditor::new(editor_id, &mut edited).name(tr!("Frame script")).hint(tr!("// Type or paste a frame script")).problems(&bad).marks(&marks, current).scroll_to(scroll_to).rows(12).show(ui).changed();
+    let view = app.s.script_view;
+    let mut editor = |ui: &mut egui::Ui| {
+        CodeEditor::new(editor_id, &mut edited)
+            .name(tr!("Frame script"))
+            .hint(tr!("// Type or paste a frame script"))
+            .problems(&bad)
+            .marks(&marks, current)
+            .scroll_to(scroll_to)
+            .word_wrap(view.word_wrap)
+            .invisibles(view.invisibles)
+            .line_numbers(view.line_numbers)
+            .rows(12)
+            .show(ui)
+            .changed()
+    };
     let changed = if room.is_finite() { ui.allocate_ui(egui::vec2(width, (room - STATUS_H).max(0.0)), |ui| editor(ui)).inner } else { editor(ui) };
     // The caret, where egui keeps it for this editor.
     let at = egui::text_edit::TextEditState::load(ui.ctx(), editor_id).and_then(|st| st.cursor.char_range()).map_or(0, |r| r.primary.index.into());
@@ -391,6 +405,24 @@ fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&S
         let mut p = t.base.clone();
         p["text"] = json!(edited);
         run(app, true, tr_noop!("Edit script"), "script.set", p);
+    }
+}
+
+/// How the Actions panel's code editor shows (View › Word Wrap, Show Invisible Characters, Line
+/// Numbers; #725), into the preferences so it comes back next session: like the rulers and grid,
+/// never in screenshot or test runs, which don't write the user's preferences.
+pub fn sync_view(app: &mut App) {
+    let v = app.s.script_view;
+    if (v.word_wrap, v.invisibles, v.line_numbers) == (app.prefs.word_wrap, app.prefs.invisibles, app.prefs.line_numbers) {
+        return;
+    }
+    app.prefs.word_wrap = v.word_wrap;
+    app.prefs.invisibles = v.invisibles;
+    app.prefs.line_numbers = v.line_numbers;
+    if app.shot.is_none()
+        && let Err(e) = app.prefs.save()
+    {
+        app.status_err(tr!("Could not save preferences: {e}", e = e));
     }
 }
 

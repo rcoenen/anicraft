@@ -241,6 +241,7 @@ pub fn find_command(id: &str) -> Option<CommandSpec> {
 pub use history::{Recorded, Snapshot, StateId};
 pub use selection::Selection;
 pub use snap::{Accuracy, SnapTo, ViewAids};
+pub use cmds_script::ScriptView;
 pub use cmds_layer::LAYER_COLORS;
 
 /// The command namespaces that change a timeline's layers and frames, refused while a group is
@@ -422,6 +423,9 @@ pub struct Session {
     /// Whether the rulers, grid and guides show and snap (ADR 0076): the editor's, not the
     /// document's.
     pub aids: ViewAids,
+    /// How the Actions panel's code editor shows (View › Word Wrap, Show Invisible Characters,
+    /// Line Numbers; #725): the editor's, not the document's, and kept in its preferences.
+    pub script_view: cmds_script::ScriptView,
     /// The style new text gets (the last one used).
     pub text_style: cmds_text::TextStyle,
     history: History,
@@ -591,6 +595,7 @@ impl Session {
             imported: None,
             style: ToolStyle::default(),
             aids: ViewAids::default(),
+            script_view: ScriptView::default(),
             text_style: cmds_text::TextStyle::default(),
             history: History::default(),
             gesture: None,

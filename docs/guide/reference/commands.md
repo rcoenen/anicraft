@@ -1,6 +1,6 @@
 # Command reference
 
-Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 423 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
+Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 426 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
 
 This page is generated from the command registry, so it always matches the version of AniCraft it came with.
 
@@ -128,6 +128,12 @@ This page is generated from the command registry, so it always matches the versi
   Parameters: `{} removes every guide from this scene (undoable)`
 - **Snap to Pixels** `view.snap_pixels` · View › Snapping
   Parameters: `{on?: bool} (default: toggle) points being drawn, dragged or moved go to whole stage pixels where nothing else snaps them`
+- **Word Wrap** `script.word_wrap`
+  Parameters: `{on?: bool} (default: toggle) long lines in the Actions panel's code wrap at word boundaries inside the editor instead of running past its edge; the gutter still numbers logical lines only; kept with the preferences, changes nothing in the document`
+- **Show Invisible Characters** `script.invisibles` · **Ctrl+Shift+8** (macOS **⇧⌘8**)
+  Parameters: `{on?: bool} (default: toggle) spaces, tabs and line ends in the code shown as faint marks, without changing the script or where the caret and selection are; kept with the preferences`
+- **Line Numbers** `script.line_numbers`
+  Parameters: `{on?: bool} (default: toggle) the line-number gutter beside the code; off, the code takes its width; kept with the preferences`
 
 ## Insert
 

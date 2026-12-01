@@ -185,6 +185,24 @@ Above the code, the panel says either **Runs in Test Movie and the HTML canvas e
 **Doesn't run** with each problem, its line and its column. Click a problem to put the cursor
 there; lines with problems are marked by their numbers.
 
+### How the code shows
+
+Three view options in the **View** menu change how the code looks, not the script; they are
+kept with your preferences, so the editor opens the same way next time. They work the same from
+the CLI and MCP (`script.word_wrap`, `script.invisibles`, `script.line_numbers`), each taking
+`{on}` or turning over when it is left out.
+
+* **Word wrap** (off at first): long lines wrap at word boundaries inside the editor instead of
+  running past its edge, so there is nothing to scroll sideways. The gutter still numbers the
+  script's lines: a line that wraps onto several rows keeps its one number, on the first row.
+* **Show Invisible Characters** (off at first; **Ctrl+Shift+8**): spaces, tabs and line ends show
+  as faint marks over the code. The marks are drawn beside the characters, so typing, the caret
+  and the selection stay exactly where they were.
+* **Line numbers** (on at first): turn it off to take the gutter away; the code then uses the
+  whole width.
+
+Each says what it did in the status bar, so the change is heard as well as seen.
+
 ### Go to a line
 
 **Edit › Go to Line** opens a small dialog with the caret's line already in its field. Type

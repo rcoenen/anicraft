@@ -820,3 +820,33 @@ fn goto_line_reports_the_start_of_a_line_and_clamps_out_of_range() {
     assert!(s.execute("script.goto_line", &json!({"line": "three"})).is_err());
 }
 
+
+// ----- the script editor's view options (#725) -------------------------------------------------
+
+#[test]
+fn script_view_options_toggle_and_are_set_without_changing_the_document() {
+    let cmds = crate::commands();
+    for id in ["script.word_wrap", "script.invisibles", "script.line_numbers"] {
+        let spec = cmds.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("{id} is registered"));
+        assert_eq!((spec.menu, spec.mutates), ("View", false), "{id} is a View setting, not an edit");
+        assert!(crate::cmds_plugin::plugin_may_call(id).is_err(), "a plug-in can't change how the code shows: {id}");
+    }
+    let mut s = Session::new(sample::interactive());
+    assert_eq!(s.script_view, crate::ScriptView { word_wrap: false, invisibles: false, line_numbers: true }, "as the editor opens");
+    let steps = s.history().undo_len();
+    // Leaving `on` out turns the option over; giving it sets it either way.
+    let v = s.execute("script.word_wrap", &json!({})).unwrap();
+    assert_eq!((v["word_wrap"].as_bool(), s.script_view.word_wrap), (Some(true), true));
+    assert_eq!(s.execute("script.word_wrap", &json!({"on": false})).unwrap()["word_wrap"], false);
+    let v = s.execute("script.invisibles", &json!({"on": true})).unwrap();
+    assert_eq!((v["invisibles"].as_bool(), v["line_numbers"].as_bool()), (Some(true), Some(true)), "every option is answered");
+    assert_eq!(s.execute("script.invisibles", &json!({})).unwrap()["invisibles"], false);
+    assert_eq!(s.execute("script.line_numbers", &json!({"on": false})).unwrap()["line_numbers"], false);
+    assert_eq!(s.execute("script.line_numbers", &json!({})).unwrap()["line_numbers"], true);
+    assert_eq!(s.execute("script.line_numbers", &json!({"on": true})).unwrap()["line_numbers"], true);
+    // None of it is an undo step or a change to the document.
+    assert_eq!(s.history().undo_len(), steps);
+    assert!(!s.is_dirty());
+    // A value that isn't a bool is refused, not read as a toggle.
+    assert!(s.execute("script.word_wrap", &json!({"on": "yes"})).is_err());
+}

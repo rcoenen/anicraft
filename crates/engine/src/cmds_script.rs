@@ -10,6 +10,10 @@
 //! A keyframe holds actions, a plug-in
 //! frame script *or* a kept script (one `Keyframe.script`), so setting one replaces the other,
 //! as one undo step.
+//!
+//! How the script editor shows its code is a view setting, like the rulers and grid:
+//! `script.word_wrap`, `script.invisibles` and `script.line_numbers` set [`ScriptView`] on the
+//! session, which the editor keeps in its preferences. These change nothing in the document.
 
 use crate::cmds_actions::{Scope, keyframe_in};
 use crate::params::*;
@@ -20,6 +24,26 @@ use anicraft_doc::player::{TimelineRef, link_problems};
 use anicraft_doc::{Document, Linkage, SymbolId, SymbolKind};
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+/// How the script editor shows its code (`View › Word Wrap` and the two beside it): the
+/// editor's working setting, like [`crate::ViewAids`], never the document's or its undo history.
+/// The desktop app keeps it in its preferences, so it comes back next session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptView {
+    /// Long lines wrap at word boundaries inside the editor instead of running past its edge.
+    pub word_wrap: bool,
+    /// Spaces, tabs and line ends show as faint marks.
+    pub invisibles: bool,
+    /// The line-number gutter shows beside the code.
+    pub line_numbers: bool,
+}
+
+impl Default for ScriptView {
+    fn default() -> Self {
+        // As the editor opens: line numbers show; wrapping and the marks are off.
+        ScriptView { word_wrap: false, invisibles: false, line_numbers: true }
+    }
+}
 
 pub fn specs() -> Vec<CommandSpec> {
     let c = |id, label, menu, shortcut, params, mutates, run| CommandSpec { id, label, menu, shortcut, params, mutates, run };
@@ -37,7 +61,24 @@ pub fn specs() -> Vec<CommandSpec> {
         c("script.find_next", "Find Next in Script", "", None, "{the script.find_in query, at?: the current match's character start (leave it out for the first)} → {index, start, end, line, column, total, wrapped} the match after `at`, wrapping round to the first; `index` is null when there is no match", false, find_next),
         c("script.find_prev", "Find Previous in Script", "", None, "{the script.find_in query, at?: the current match's character start (leave it out for the last)} → {index, start, end, line, column, total, wrapped} the match before `at`, wrapping round to the last; `index` is null when there is no match", false, find_prev),
         c("script.replace_in", "Replace in Script", "", None, "{text, replacement (with regex, $1 and ${name} put back a group; empty removes the match), match_case?, whole_word?, regex?, at?: the character start of the one match to replace (omit: every match), symbol?: id, layer?, frame?} → {replaced, cleared, text, after (the character just past the one replacement)} replaces matches in the one kept frame script as one undo step; a script left blank is cleared; a result past 1 MiB is refused whole", true, replace_in),
+        c("script.word_wrap", "Word Wrap", "View", None, "{on?: bool} (default: toggle) long lines in the Actions panel's code wrap at word boundaries inside the editor instead of running past its edge; the gutter still numbers logical lines only; kept with the preferences, changes nothing in the document", false, |s, p| toggle_view(s, p, |v| &mut v.word_wrap)),
+        c("script.invisibles", "Show Invisible Characters", "View", Some("Ctrl+Shift+8"), "{on?: bool} (default: toggle) spaces, tabs and line ends in the code shown as faint marks, without changing the script or where the caret and selection are; kept with the preferences", false, |s, p| toggle_view(s, p, |v| &mut v.invisibles)),
+        c("script.line_numbers", "Line Numbers", "View", None, "{on?: bool} (default: toggle) the line-number gutter beside the code; off, the code takes its width; kept with the preferences", false, |s, p| toggle_view(s, p, |v| &mut v.line_numbers)),
     ]
+}
+
+/// A script view option toggled or set: `on` given sets it, left out turns it over. Returns the
+/// three options, as every one of them does.
+fn toggle_view(s: &mut Session, p: &Value, field: fn(&mut ScriptView) -> &mut bool) -> Result<Value> {
+    let f = field(&mut s.script_view);
+    *f = opt_bool(p, "on")?.unwrap_or(!*f);
+    Ok(script_view_json(s))
+}
+
+/// The script editor's view options, as its commands return them.
+pub(crate) fn script_view_json(s: &Session) -> Value {
+    let v = s.script_view;
+    json!({"word_wrap": v.word_wrap, "invisibles": v.invisibles, "line_numbers": v.line_numbers})
 }
 
 fn language(p: &Value) -> Result<Option<Language>> {

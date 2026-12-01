@@ -309,6 +309,70 @@ fn a_problem_moves_the_caret_and_announces_where_it_went() {
     assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Line 2, column 1"), "and it is announced: {:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
 }
 
+// ----- the code's view options (#725) ---------------------------------------------------------
+
+/// The code editor's place on screen, as a screen reader meets it.
+fn editor_rect(ui: &Ui) -> egui::Rect {
+    let b = ui
+        .nodes
+        .values()
+        .find(|n| n.role() == egui::accesskit::Role::MultilineTextInput && n.label() == Some("Frame script"))
+        .and_then(|n| n.bounds())
+        .unwrap_or_else(|| panic!("no editor on screen: {:?}", ui.texts()));
+    egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
+}
+
+#[test]
+fn hiding_line_numbers_takes_the_gutter_away_and_gives_the_code_its_width() {
+    let (mut ui, _) = on_a_script();
+    let with = editor_rect(&ui);
+    ui.app.run("script.line_numbers", json!({"on": false}));
+    ui.settle();
+    let without = editor_rect(&ui);
+    assert!(without.left() < with.left(), "the gutter is gone: {with:?} then {without:?}");
+    assert!(without.width() > with.width(), "the code takes the gutter's width: {with:?} then {without:?}");
+    assert!(!ui.app.prefs.line_numbers, "the choice is kept with the preferences");
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Line numbers hidden"), "the change is announced: {:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
+    // Back on, the gutter returns and the code gives the room back.
+    ui.app.run("script.line_numbers", json!({"on": true}));
+    ui.settle();
+    let back = editor_rect(&ui);
+    assert!(back.left() > without.left() && back.width() < without.width());
+    assert!(ui.app.prefs.line_numbers);
+}
+
+#[test]
+fn wrap_and_invisible_marks_change_how_the_code_shows_and_not_the_script() {
+    let mut s = Session::new(sample::interactive());
+    s.execute("scene.select", &json!({"scene": 0})).unwrap();
+    let top = s.doc.timeline(0).layers[0].id.0;
+    let text = "var a_long_name = 1;\n\tstop();";
+    script(&mut s, None, top, 0, text);
+    let mut ui = open_panel(s);
+    assert_eq!(ui.editor().as_deref(), Some(text));
+    ui.app.run("script.word_wrap", json!({"on": true}));
+    ui.settle();
+    assert_eq!(ui.editor().as_deref(), Some(text), "wrapping never rewrites the script");
+    assert!(ui.app.s.script_view.word_wrap && ui.app.prefs.word_wrap, "on, and kept with the preferences");
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Word wrap on"), "{:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
+    ui.app.run("script.invisibles", json!({"on": true}));
+    ui.settle();
+    assert_eq!(ui.editor().as_deref(), Some(text), "marks are drawn over the text, not in it");
+    assert!(ui.app.s.script_view.invisibles && ui.app.prefs.invisibles);
+    assert!(ui.app.status.as_ref().is_some_and(|s| s.text == "Invisible characters shown"), "{:?}", ui.app.status.as_ref().map(|s| s.text.clone()));
+    // A long line with wrapping on stays one line of the script, however many rows it takes.
+    assert_eq!(crate::actions_panel::caret_position(text, text.chars().count()), (2, 9, 2), "the line count is the script's, not the rows'");
+}
+
+#[test]
+fn script_view_preferences_round_trip_and_older_files_open_with_the_defaults() {
+    let older = crate::prefs::Prefs::from_json(r#"{"ui_scale": 1.25}"#);
+    assert_eq!((older.word_wrap, older.invisibles, older.line_numbers), (false, false, true), "line numbers on, wrapping and marks off");
+    let chosen = crate::prefs::Prefs { word_wrap: true, invisibles: true, line_numbers: false, ..Default::default() };
+    let back = crate::prefs::Prefs::from_json(&serde_json::to_string(&chosen).unwrap());
+    assert_eq!((back.word_wrap, back.invisibles, back.line_numbers), (true, true, false));
+}
+
 // ----- instance events, in Properties -------------------------------------------------------
 
 /// The interactive sample with its Play button selected.
