@@ -31,11 +31,13 @@ pub enum Panel {
     Swatches,
     /// The tools (ADR 0087): a slim bar on a side of the editor, or a panel like the others.
     Tools,
+    /// The frames of the selected graphic instance's symbol, to choose its first frame (ADR 0141).
+    FramePicker,
 }
 
 impl Panel {
     /// In the Window menu's order.
-    pub const ALL: [Panel; 13] = [Panel::Actions, Panel::Align, Panel::Colour, Panel::History, Panel::LayerDepth, Panel::Library, Panel::MotionEditor, Panel::MovieExplorer, Panel::Output, Panel::Properties, Panel::Swatches, Panel::Timeline, Panel::Tools];
+    pub const ALL: [Panel; 14] = [Panel::Actions, Panel::Align, Panel::Colour, Panel::FramePicker, Panel::History, Panel::LayerDepth, Panel::Library, Panel::MotionEditor, Panel::MovieExplorer, Panel::Output, Panel::Properties, Panel::Swatches, Panel::Timeline, Panel::Tools];
 
     /// Its machine name, in the preferences (English, never translated).
     pub fn id(self) -> &'static str {
@@ -53,6 +55,7 @@ impl Panel {
             Panel::Output => "output",
             Panel::Swatches => "swatches",
             Panel::Tools => "tools",
+            Panel::FramePicker => "frame_picker",
         }
     }
 
@@ -73,6 +76,7 @@ impl Panel {
             Panel::Output => "view.panel.output",
             Panel::Swatches => "view.panel.swatches",
             Panel::Tools => "view.panel.tools",
+            Panel::FramePicker => "view.panel.frame_picker",
         }
     }
 
@@ -100,6 +104,7 @@ impl Panel {
             Panel::Output => tr_noop!("Output"),
             Panel::Swatches => tr_noop!("Swatches"),
             Panel::Tools => tr_noop!("Tools"),
+            Panel::FramePicker => tr_noop!("Frame Picker"),
         }
     }
 
@@ -120,6 +125,7 @@ impl Panel {
             Panel::LayerDepth => [440.0, 260.0],
             // Two columns of tools.
             Panel::Tools => [MIN_FLOAT, 520.0],
+            Panel::FramePicker => [380.0, 440.0],
             _ => [320.0, 460.0],
         }
     }
@@ -732,6 +738,7 @@ impl Layout {
         for side in Side::ALL {
             let zone = self.zone_mut(side);
             for g in &mut zone.groups {
+                let selected = g.tabs.get(g.active).copied();
                 g.tabs.retain(|p| {
                     let keep = !p.floats_only();
                     if !keep {
@@ -739,9 +746,7 @@ impl Layout {
                     }
                     keep
                 });
-                if g.active >= g.tabs.len() {
-                    g.active = 0;
-                }
+                g.active = selected.and_then(|s| g.tabs.iter().position(|p| *p == s)).unwrap_or(0);
             }
             zone.groups.retain(|g| !g.tabs.is_empty());
         }
@@ -816,9 +821,11 @@ fn default_home(p: Panel) -> Home {
         // Layer Depth opens as a tab beside the Library, under Properties, where it has the
         // width for its tracks.
         Panel::LayerDepth => (Side::Right, Some(Panel::Library)),
+        // The Frame Picker opens floating, beside the stage it poses (it docks like any other).
+        Panel::FramePicker => (Side::Right, Some(Panel::Library)),
         Panel::Tools => (Side::Left, None),
     };
-    Home { side, near, floating: p == Panel::Actions, beside: None, bar: p == Panel::Tools }
+    Home { side, near, floating: matches!(p, Panel::Actions | Panel::FramePicker), beside: None, bar: p == Panel::Tools }
 }
 
 // ----- workspaces ---------------------------------------------------------------------------------
@@ -1354,5 +1361,15 @@ mod tests {
         assert!(w.save_as("essentials", &mine).is_err() && w.save_as("Animator", &mine).is_err() && w.save_as(" ", &mine).is_err());
         assert!(w.switch("nope").is_none());
         assert_eq!(w.keys(), vec!["essentials", "animator", "designer", "Inking"]);
+    }
+
+    #[test]
+    fn tidy_preserves_selected_tab_when_evicting_actions() {
+        let mut l = Layout::default();
+        l.bottom.groups.push(Group { tabs: vec![Panel::Actions, Panel::Timeline, Panel::MotionEditor], active: 1, share: 1.0, folded: false });
+        l.tidy();
+        assert_eq!(l.bottom.groups[0].tabs, vec![Panel::Timeline, Panel::MotionEditor]);
+        assert_eq!(l.bottom.groups[0].active, 0, "Timeline stays selected after Actions moves out");
+        assert!(l.floating.iter().any(|f| f.tabs == vec![Panel::Actions]));
     }
 }
