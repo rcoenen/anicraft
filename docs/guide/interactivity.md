@@ -152,7 +152,13 @@ you type keeps the script. The editor has line numbers and colours the code, and
 burst of typing undoes in one step. Under it, **Line 3 of 20, Col 7** says where the caret is,
 counting a tab as one column; it follows every keystroke and caret move, and is empty when the
 panel shows no code (an action list, a plug-in entry, or no keyframe).
-The document's script language is shown and changed in Properties, not here.
+
+The script language belongs to the whole document, as in Animate: every script in it is
+ActionScript 3.0, ActionScript 1.0 & 2.0, or Other (for older documents that only hold scripts in
+another language, kept as text that does not run). Change it in **Properties › Document** or
+**Publish Settings** (**Script language**). An imported Animate document keeps the language its
+publish settings name, even if it has no scripts yet, and scripts pasted from another document
+take this document's language.
 
 Beside the editor, the **Scripts** tree lists every keyframe in the document that holds a script,
 an action list or a plug-in entry (a row says which when it isn't code):
