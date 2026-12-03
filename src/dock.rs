@@ -712,6 +712,7 @@ impl Layout {
         for side in Side::ALL {
             let zone = self.zone_mut(side);
             for g in &mut zone.groups {
+                let selected = g.tabs.get(g.active).copied();
                 g.tabs.retain(|p| {
                     let keep = !p.floats_only();
                     if !keep {
@@ -719,9 +720,7 @@ impl Layout {
                     }
                     keep
                 });
-                if g.active >= g.tabs.len() {
-                    g.active = 0;
-                }
+                g.active = selected.and_then(|s| g.tabs.iter().position(|p| *p == s)).unwrap_or(0);
             }
             zone.groups.retain(|g| !g.tabs.is_empty());
         }
@@ -1292,5 +1291,15 @@ mod tests {
         assert!(w.save_as("essentials", &mine).is_err() && w.save_as("Animator", &mine).is_err() && w.save_as(" ", &mine).is_err());
         assert!(w.switch("nope").is_none());
         assert_eq!(w.keys(), vec!["essentials", "animator", "designer", "Inking"]);
+    }
+
+    #[test]
+    fn tidy_preserves_selected_tab_when_evicting_actions() {
+        let mut l = Layout::default();
+        l.bottom.groups.push(Group { tabs: vec![Panel::Actions, Panel::Timeline, Panel::MotionEditor], active: 1, share: 1.0, folded: false });
+        l.tidy();
+        assert_eq!(l.bottom.groups[0].tabs, vec![Panel::Timeline, Panel::MotionEditor]);
+        assert_eq!(l.bottom.groups[0].active, 0, "Timeline stays selected after Actions moves out");
+        assert!(l.floating.iter().any(|f| f.tabs == vec![Panel::Actions]));
     }
 }
