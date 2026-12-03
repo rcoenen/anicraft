@@ -172,6 +172,7 @@ fn a_pinned_symbol_script_and_a_pinned_scene_script_both_take_edits_by_their_own
         assert!(crate::find_command(id).is_some(), "{id} is registered");
         assert!(crate::cmds_plugin::plugin_may_call(id).is_ok(), "plug-ins may pin scripts: {id}");
     }
+}
 
 #[test]
 fn group_member_scripts_are_normalized_with_document_language() {
