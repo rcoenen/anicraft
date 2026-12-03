@@ -75,7 +75,9 @@ pub fn spans(src: &str) -> Vec<Span> {
                 let d = src[at..].chars().next().unwrap_or('\0');
                 if d == '\\' {
                     at += 1;
-                    if at < src.len() {
+                    if src[at..].starts_with("\r\n") {
+                        at += 2;
+                    } else if at < src.len() {
                         at += src[at..].chars().next().map_or(1, char::len_utf8);
                     }
                 } else if d == c {
@@ -635,5 +637,13 @@ mod tests {
             let spans = spans(src);
             assert_covers(src, &spans);
         }
+    }
+
+    #[test]
+    fn escaped_crlf_keeps_string_closed() {
+        let src = "\"a\\\r\nb\"; var x = 1;";
+        let spans = spans(src);
+        assert_covers(src, &spans);
+        assert_eq!(coloured(src), [(Kind::String, "\"a\\\r\nb\""), (Kind::Keyword, "var"), (Kind::Number, "1")]);
     }
 }
