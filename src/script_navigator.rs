@@ -288,29 +288,48 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
                     crate::theme::accent_bar(p, egui::Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height())));
                 }
                 let indent = 8.0 + row.depth().min(8) as f32 * 14.0;
-                let mut job = egui::text::LayoutJob::default();
                 let name = match row {
-                    Row::Group { name, count, open, .. } => {
-                        let chevron = egui::Rect::from_center_size(pos2(rect.left() + indent + 6.0, rect.center().y), vec2(12.0, 12.0));
-                        icons::paint(p, chevron, if *open { Icon::ChevronDown } else { Icon::ChevronRight }, T.icon);
-                        let shown = group_text(name, *count);
-                        job.append(&shown, 0.0, egui::TextFormat { font_id: font(Type::Body), color: color(Type::Body), ..Default::default() });
-                        shown
-                    }
-                    Row::Script { script, .. } => {
-                        // The layer in full, then where in it; one text, which is also its name.
-                        let said = script_text(script);
-                        let (layer, rest) = if said.starts_with(script.layer_name.as_str()) { said.split_at(script.layer_name.len()) } else { (said.as_str(), "") };
-                        job.append(layer, 0.0, egui::TextFormat { font_id: font(Type::Body), color: color(Type::Body), ..Default::default() });
-                        job.append(rest, 0.0, egui::TextFormat { font_id: font(Type::Label), color: color(Type::Label), ..Default::default() });
-                        said.clone()
-                    }
+                    Row::Group { name, count, .. } => group_text(name, *count),
+                    Row::Script { script, .. } => script_text(script),
                 };
-                let x = rect.left() + indent + if matches!(row, Row::Group { .. }) { 18.0 } else { 6.0 };
-                job.wrap.max_width = f32::INFINITY;
-                let galley = ui.painter().layout_job(job);
-                let at = pos2(x, rect.center().y - galley.rect.height() / 2.0);
-                ui.painter().with_clip_rect(rect.intersect(ui.clip_rect())).galley(at, galley, color(Type::Body));
+                if ui.is_rect_visible(rect) {
+                    let clip = rect.intersect(ui.clip_rect());
+                    let x = rect.left() + indent + if matches!(row, Row::Group { .. }) { 18.0 } else { 6.0 };
+                    match row {
+                        Row::Group { open, .. } => {
+                            let chevron = egui::Rect::from_center_size(pos2(rect.left() + indent + 6.0, rect.center().y), vec2(12.0, 12.0));
+                            icons::paint(p, chevron, if *open { Icon::ChevronDown } else { Icon::ChevronRight }, T.icon);
+                            let galley = ui.painter().layout_no_wrap(name.clone(), font(Type::Body), color(Type::Body));
+                            let at = pos2(x, rect.center().y - galley.rect.height() / 2.0);
+                            ui.painter().with_clip_rect(clip).galley(at, galley, color(Type::Body));
+                        }
+                        Row::Script { script, .. } => {
+                            // Reserve space for the frame suffix so long layer names never hide which frame a script lives on.
+                            let (layer, rest) = if name.starts_with(script.layer_name.as_str()) { name.split_at(script.layer_name.len()) } else { (name.as_str(), "") };
+                            let rest_galley = ui.painter().layout_no_wrap(rest.to_string(), font(Type::Label), color(Type::Label));
+                            let pad_right = 6.0;
+                            let avail = (rect.right() - pad_right - x).max(0.0);
+                            let layer_galley = ui.painter().layout_no_wrap(layer.to_string(), font(Type::Body), color(Type::Body));
+                            let total = layer_galley.rect.width() + rest_galley.rect.width();
+                            if total <= avail || rest.is_empty() {
+                                let at_layer = pos2(x, rect.center().y - layer_galley.rect.height() / 2.0);
+                                let at_rest = pos2(x + layer_galley.rect.width(), rect.center().y - rest_galley.rect.height() / 2.0);
+                                let painter = ui.painter().with_clip_rect(clip);
+                                painter.galley(at_layer, layer_galley, color(Type::Body));
+                                painter.galley(at_rest, rest_galley, color(Type::Label));
+                            } else {
+                                let rest_w = rest_galley.rect.width().min(avail);
+                                let rest_x = (rect.right() - pad_right - rest_w).max(x);
+                                let layer_clip = egui::Rect::from_min_max(rect.min, pos2(rest_x, rect.max.y)).intersect(clip);
+                                let at_layer = pos2(x, rect.center().y - layer_galley.rect.height() / 2.0);
+                                ui.painter().with_clip_rect(layer_clip).galley(at_layer, layer_galley, color(Type::Body));
+                                let at_rest = pos2(rest_x, rect.center().y - rest_galley.rect.height() / 2.0);
+                                ui.painter().with_clip_rect(clip).galley(at_rest, rest_galley, color(Type::Label));
+                            }
+                        }
+                    }
+                }
+                let resp = resp.on_hover_text(&name);
                 resp.widget_info(|| WidgetInfo::labeled(Role::TreeItem, true, &name));
                 let (depth, open) = match row {
                     Row::Group { depth, open, .. } => (*depth, Some(*open)),
@@ -373,7 +392,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
         });
     });
 
-    if arrived {
+    if arrived || pending.is_some_and(|p| !list.iter().any(|r| r.key() == p)) {
         app.script_nav.pending = None;
     } else if pending.is_some() {
         ctx.request_repaint();
