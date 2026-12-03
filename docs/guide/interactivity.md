@@ -150,7 +150,13 @@ Animate documents often carry ActionScript on their frames, and you can write yo
 a keyframe and type in the Actions panel: an empty keyframe shows the editor, and the first line
 you type keeps the script. The editor has line numbers and colours the code, and edits live; a
 burst of typing undoes in one step. Under it, **Line 3 of 20, Col 7** says where the caret is.
-The document's script language is shown and changed in Properties, not here.
+
+The script language belongs to the whole document, as in Animate: every script in it is
+ActionScript 3.0, ActionScript 1.0 & 2.0, or Other (for older documents that only hold scripts in
+another language, kept as text that does not run). Change it in **Properties › Document** or
+**Publish Settings** (**Script language**). An imported Animate document keeps the language its
+publish settings name, even if it has no scripts yet, and scripts pasted from another document
+take this document's language.
 
 Beside the editor, the **Scripts** tree lists every keyframe in the document that holds a script,
 an action list or a plug-in entry (a row says which when it isn't code):
