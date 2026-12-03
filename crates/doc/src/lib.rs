@@ -2107,9 +2107,23 @@ fn script_language_is_default(lang: &actions::Language) -> bool {
     *lang == actions::Language::default()
 }
 
-/// Whether any keyframe in `tl` holds a `FrameScript::Source` whose language differs from `language`.
+/// Whether any keyframe in `tl` (including nested group timelines) holds a `FrameScript::Source`
+/// whose language differs from `language`.
 fn timeline_has_mismatched_script(tl: &Timeline, language: actions::Language) -> bool {
-    tl.layers.iter().any(|l| l.keyframes.iter().any(|k| k.script.as_ref().and_then(actions::FrameScript::source).is_some_and(|s| s.language != language)))
+    timeline_has_mismatched_script_depth(tl, language, 0)
+}
+
+fn timeline_has_mismatched_script_depth(tl: &Timeline, language: actions::Language, depth: usize) -> bool {
+    tl.layers.iter().any(|l| {
+        l.keyframes.iter().any(|k| {
+            k.script.as_ref().and_then(actions::FrameScript::source).is_some_and(|s| s.language != language)
+                || (depth < MAX_GROUP_DEPTH
+                    && k.elements.iter().any(|e| match &e.kind {
+                        ElementKind::Group { members } => timeline_has_mismatched_script_depth(members, language, depth + 1),
+                        _ => false,
+                    }))
+        })
+    })
 }
 
 /// Re-tags a single keyframe's `FrameScript::Source` to `language` if it differs, keeping its
@@ -2126,19 +2140,47 @@ pub fn normalize_keyframe_script_language(k: &mut Keyframe, language: actions::L
     true
 }
 
-/// Re-tags every mismatched `FrameScript::Source` in `tl` to `language`. Returns the count updated.
+/// Re-tags every mismatched `FrameScript::Source` in `tl` (including nested group timelines) to
+/// `language`. Returns the count updated.
 pub fn normalize_timeline_script_language(tl: &mut Timeline, language: actions::Language) -> usize {
+    normalize_timeline_script_language_depth(tl, language, 0)
+}
+
+fn normalize_timeline_script_language_depth(tl: &mut Timeline, language: actions::Language, depth: usize) -> usize {
     let mut updated = 0usize;
     for l in &mut tl.layers {
-        let has_mismatch = l.keyframes.iter().any(|k| k.script.as_ref().and_then(actions::FrameScript::source).is_some_and(|s| s.language != language));
+        let has_mismatch = l.keyframes.iter().any(|k| {
+            k.script.as_ref().and_then(actions::FrameScript::source).is_some_and(|s| s.language != language)
+                || (depth < MAX_GROUP_DEPTH
+                    && k.elements.iter().any(|e| match &e.kind {
+                        ElementKind::Group { members } => timeline_has_mismatched_script_depth(members, language, depth + 1),
+                        _ => false,
+                    }))
+        });
         if !has_mismatch {
             continue;
         }
         for k in &mut Arc::make_mut(l).keyframes {
-            if k.script.as_ref().and_then(actions::FrameScript::source).is_some_and(|s| s.language != language)
-                && normalize_keyframe_script_language(Arc::make_mut(k), language)
-            {
+            let key_mismatch = k.script.as_ref().and_then(actions::FrameScript::source).is_some_and(|s| s.language != language);
+            let group_mismatch = depth < MAX_GROUP_DEPTH
+                && k.elements.iter().any(|e| match &e.kind {
+                    ElementKind::Group { members } => timeline_has_mismatched_script_depth(members, language, depth + 1),
+                    _ => false,
+                });
+            if !key_mismatch && !group_mismatch {
+                continue;
+            }
+            let k = Arc::make_mut(k);
+            if key_mismatch && normalize_keyframe_script_language(k, language) {
                 updated += 1;
+            }
+            if group_mismatch {
+                for e in &mut k.elements {
+                    let has_m = matches!(&e.kind, ElementKind::Group { members } if timeline_has_mismatched_script_depth(members, language, depth + 1));
+                    if has_m && let ElementKind::Group { members } = &mut Arc::make_mut(e).kind {
+                        updated += normalize_timeline_script_language_depth(members, language, depth + 1);
+                    }
+                }
             }
         }
     }
@@ -2149,17 +2191,33 @@ pub fn normalize_timeline_script_language(tl: &mut Timeline, language: actions::
 /// script language from its kept scripts (preferring `ActionScript3` if any AS3 script is present,
 /// otherwise the first kept script's language, or `ActionScript3` when there are none).
 fn infer_script_language(scenes: &[Arc<Scene>], library: &[Arc<Symbol>]) -> actions::Language {
+    fn visit(tl: &Timeline, depth: usize, first: &mut Option<actions::Language>) -> bool {
+        for l in &tl.layers {
+            for k in &l.keyframes {
+                if let Some(src) = k.script.as_ref().and_then(actions::FrameScript::source) {
+                    if src.language == actions::Language::ActionScript3 {
+                        return true;
+                    }
+                    first.get_or_insert(src.language);
+                }
+                if depth < MAX_GROUP_DEPTH {
+                    for e in &k.elements {
+                        if let ElementKind::Group { members } = &e.kind
+                            && visit(members, depth + 1, first)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
     let mut first = None;
     let timelines = scenes.iter().map(|s| &s.timeline).chain(library.iter().map(|s| &s.timeline));
     for tl in timelines {
-        for l in &tl.layers {
-            for k in &l.keyframes {
-                let Some(src) = k.script.as_ref().and_then(actions::FrameScript::source) else { continue };
-                if src.language == actions::Language::ActionScript3 {
-                    return actions::Language::ActionScript3;
-                }
-                first.get_or_insert(src.language);
-            }
+        if visit(tl, 0, &mut first) {
+            return actions::Language::ActionScript3;
         }
     }
     first.unwrap_or_default()
