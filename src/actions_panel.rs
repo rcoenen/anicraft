@@ -408,8 +408,11 @@ fn script_status(ui: &mut egui::Ui, src: &SourceScript, links: &[anicraft_engine
 /// numbers; under it, whether it runs and what keeps it from running. Typing edits the
 /// document live (`script.set`, one undo step per burst of typing).
 fn script_view(app: &mut App, ui: &mut egui::Ui, t: &FrameTarget, src: Option<&SourceScript>) {
-    form_row(ui, FORM_LABEL_DOCK, tr!("Document language"), |ui| {
-        language_picker(app, ui, "act_language", tr!("Document language"));
+    // The language is the document's, not the script's: shown here, changed in Properties ›
+    // Document or Publish Settings (`script.set_language`).
+    form_row(ui, FORM_LABEL_DOCK, tr!("Language"), |ui| {
+        ui.label(text(Type::Body, crate::i18n::t(app.s.doc.script_language.label())))
+            .on_hover_text(tr!("Set for the whole document: change it in Properties › Document or in Publish Settings"));
         if let Some(s) = src {
             ui.label(text(Type::Data, trn!("{n} line", "{n} lines", s.lines())).color(T.text_dim));
         }
