@@ -2963,11 +2963,12 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.label(text(Type::Data, trn!("{n} frame", "{n} frames", app.s.frame_count())).color(T.text_faint));
         });
-        // The document's script language and class, in documents that use scripts (ADR 0013, #714).
+        // The document's script language (#714), always available so an artist can choose it before
+        // typing the first script; the document class shows once the document uses scripts.
+        row_prose(ui, tr!("Script"), |ui| {
+            crate::actions_panel::language_picker(app, ui, "prop_doclang", tr!("Script language"));
+        });
         if crate::actions_panel::scripted(&app.s.doc) {
-            row_prose(ui, tr!("Script"), |ui| {
-                crate::actions_panel::language_picker(app, ui, "prop_doclang", tr!("Script language"));
-            });
             let current = app.s.doc.document_class.clone();
             row_prose(ui, tr!("Class"), |ui| {
                 if let Some(v) = crate::actions_panel::class_field(ui, "prop_docclass", &current, tr!("Document class"), tr!("The class scripts run the main timeline as (the document class). Kept with the document; scripts don't run yet")) {
