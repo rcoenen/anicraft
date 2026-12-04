@@ -23,7 +23,7 @@ fn make_doc() -> Document {
 }
 
 fn add_shape(doc: &mut Document, path: GeomPath, fill: Option<Paint>, stroke: Option<Stroke>) {
-    let shape = Shape { path: Arc::new(path), fill, stroke, fill_rule: FillRule::NonZero, merge: false, warp: None };
+    let shape = Shape { path: Arc::new(path), fill, stroke, fill_rule: FillRule::NonZero, merge: false, warp: None, primitive: None };
     let el = Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) };
     let tl = doc.timeline_mut(0);
     let layer = Arc::make_mut(&mut tl.layers[0]);
@@ -155,8 +155,8 @@ fn a_nested_movie_clip_exports_a_sprite_and_place_object() {
     // A symbol containing one shape.
     let sid = SymbolId(doc.alloc_id());
     let mut layer = Layer::new(LayerId(doc.alloc_id()), "Layer 1");
-    let shape = Shape { path: Arc::new(GeomPath::rect(0.0, 0.0, 50.0, 50.0)), fill: Some(Paint::Solid(Rgba::hex(0xff8800))), stroke: None, fill_rule: FillRule::NonZero, merge: false, warp: None };
-    layer.keyframes[0] = Arc::new(Keyframe { start: 0, duration: 1, elements: vec![Arc::new(Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) })], tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Default::default() });
+    let shape = Shape { path: Arc::new(GeomPath::rect(0.0, 0.0, 50.0, 50.0)), fill: Some(Paint::Solid(Rgba::hex(0xff8800))), stroke: None, fill_rule: FillRule::NonZero, merge: false, warp: None, primitive: None };
+    layer.keyframes[0] = Arc::new(Keyframe { start: 0, duration: 1, elements: vec![Arc::new(Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) })], tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Default::default(), effects: Default::default() });
     let symbol = Symbol { id: sid, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline { layers: vec![Arc::new(layer)] } };
     doc.library.push(Arc::new(symbol));
 
@@ -231,8 +231,8 @@ fn as2_frame_and_instance_scripts_auto_select_avm1_swf8() {
     // Add a Button symbol and place an instance with an `on (release)` script.
     let btn_id = SymbolId(doc.alloc_id());
     let mut btn_layer = Layer::new(LayerId(doc.alloc_id()), "Up");
-    let shape = Shape { path: Arc::new(GeomPath::rect(0.0, 0.0, 40.0, 20.0)), fill: Some(Paint::Solid(Rgba::hex(0x0088ff))), stroke: None, fill_rule: FillRule::NonZero, merge: false, warp: None };
-    btn_layer.keyframes[0] = Arc::new(Keyframe { start: 0, duration: 1, elements: vec![Arc::new(Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) })], tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Default::default() });
+    let shape = Shape { path: Arc::new(GeomPath::rect(0.0, 0.0, 40.0, 20.0)), fill: Some(Paint::Solid(Rgba::hex(0x0088ff))), stroke: None, fill_rule: FillRule::NonZero, merge: false, warp: None, primitive: None };
+    btn_layer.keyframes[0] = Arc::new(Keyframe { start: 0, duration: 1, elements: vec![Arc::new(Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) })], tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Default::default(), effects: Default::default() });
     doc.library.push(Arc::new(Symbol { id: btn_id, name: "PlayBtn".into(), kind: SymbolKind::Button, linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline { layers: vec![Arc::new(btn_layer)] } }));
 
     let el_id = ElementId(doc.alloc_id());
