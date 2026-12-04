@@ -2126,18 +2126,27 @@ fn timeline_has_mismatched_script_depth(tl: &Timeline, language: actions::Langua
     })
 }
 
-/// Re-tags a single keyframe's `FrameScript::Source` to `language` if it differs, keeping its
-/// text byte-for-byte. Returns `true` when updated.
+/// Re-tags a single keyframe's `FrameScript::Source` (and any scripts inside nested groups on it)
+/// to `language` if it differs, keeping text byte-for-byte. Returns `true` when anything updated.
 pub fn normalize_keyframe_script_language(k: &mut Keyframe, language: actions::Language) -> bool {
-    let Some(src) = k.script.as_ref().and_then(actions::FrameScript::source) else {
-        return false;
-    };
-    if src.language == language {
-        return false;
+    let mut changed = false;
+    if let Some(src) = k.script.as_ref().and_then(actions::FrameScript::source)
+        && src.language != language
+    {
+        let text = src.text.clone();
+        k.script = Some(actions::FrameScript::Source(Arc::new(actions::SourceScript::new(language, text))));
+        changed = true;
     }
-    let text = src.text.clone();
-    k.script = Some(actions::FrameScript::Source(Arc::new(actions::SourceScript::new(language, text))));
-    true
+    for e in &mut k.elements {
+        let has_m = matches!(&e.kind, ElementKind::Group { members } if timeline_has_mismatched_script_depth(members, language, 1));
+        if has_m
+            && let ElementKind::Group { members } = &mut Arc::make_mut(e).kind
+            && normalize_timeline_script_language_depth(members, language, 1) > 0
+        {
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Re-tags every mismatched `FrameScript::Source` in `tl` (including nested group timelines) to
@@ -2171,7 +2180,11 @@ fn normalize_timeline_script_language_depth(tl: &mut Timeline, language: actions
                 continue;
             }
             let k = Arc::make_mut(k);
-            if key_mismatch && normalize_keyframe_script_language(k, language) {
+            if key_mismatch
+                && let Some(src) = k.script.as_ref().and_then(actions::FrameScript::source)
+            {
+                let text = src.text.clone();
+                k.script = Some(actions::FrameScript::Source(Arc::new(actions::SourceScript::new(language, text))));
                 updated += 1;
             }
             if group_mismatch {
