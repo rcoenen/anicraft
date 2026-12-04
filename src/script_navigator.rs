@@ -335,6 +335,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
                 if resp.has_focus() {
                     ui.painter().rect_stroke(rect.shrink(1.0), T.rc(), Stroke::new(2.0, T.accent), StrokeKind::Inside);
                 }
+                if resp.gained_focus() {
+                    app.script_nav.cursor = Some(key);
+                }
                 if resp.gained_focus() || (current && scroll_to_shown) {
                     resp.scroll_to_me(None);
                 }
