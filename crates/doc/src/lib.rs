@@ -2096,9 +2096,21 @@ impl From<DocumentFile> for Document {
         if let Some(tl) = f.timeline {
             scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), timeline: tl, guides: Vec::new() }));
         }
-        let inferred = f.script_language.unwrap_or_else(|| infer_script_language(&scenes, &f.library));
-        let mut doc = Document { stage: f.stage, scenes, library: f.library, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, script_language: inferred, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id };
-        doc.set_script_language(inferred);
+        let mut doc = Document { stage: f.stage, scenes, library: f.library, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, script_language: f.script_language.unwrap_or_default(), publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id };
+        let language = match f.script_language {
+            Some(l) => l,
+            // A file from before the setting, with a script in another language than the default:
+            // the language is the one its scripts use, counting only the scripts that survive the
+            // repair every load does (a keyframe past `MAX_FRAME` is dropped, so it doesn't decide).
+            None if doc.scenes.iter().map(|s| &s.timeline).chain(doc.library.iter().map(|s| &s.timeline)).any(|tl| timeline_has_mismatched_script(tl, actions::Language::default())) => {
+                let mut repaired = doc.clone();
+                repaired.repair();
+                infer_script_language(&repaired.scenes, &repaired.library)
+            }
+            None => actions::Language::default(),
+        };
+        doc.script_language = language;
+        doc.set_script_language(language);
         doc
     }
 }
@@ -2365,8 +2377,15 @@ impl Document {
     pub fn has_mixed_armatures(&self) -> bool {
         self.timelines().flat_map(|tl| &tl.layers).any(|l| l.kind == LayerKind::Armature && l.armature.as_ref().is_some_and(|a| a.is_mixed()))
     }
-    /// Repairs a loaded document: ids, sizes and keyframe order.
+    /// Repairs a loaded document: ids, sizes and keyframe order, and every kept script in the
+    /// document's script language.
     pub fn sanitize(&mut self) {
+        self.repair();
+        self.set_script_language(self.script_language);
+    }
+    /// [`Document::sanitize`] but for the scripts' language, which a file from before the setting
+    /// infers from the scripts that survive this.
+    fn repair(&mut self) {
         let s = &mut self.stage;
         s.width = s.width.clamp(1, MAX_STAGE_EDGE);
         s.height = s.height.clamp(1, MAX_STAGE_EDGE);
@@ -2431,7 +2450,6 @@ impl Document {
         if !self.document_class.is_empty() && !actions::valid_class_name(&self.document_class) {
             self.document_class.clear();
         }
-        self.set_script_language(self.script_language);
         // Swatches that can't be repaired are dropped; at most MAX_SWATCHES are kept.
         let swatches: Vec<Swatch> = self.swatches.iter().filter_map(Swatch::sanitized).take(MAX_SWATCHES).collect();
         if swatches != *self.swatches {

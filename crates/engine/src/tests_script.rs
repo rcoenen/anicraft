@@ -89,6 +89,21 @@ fn document_script_language_updates_all_scripts_normalizes_paste_and_infers_lega
 }
 
 #[test]
+fn a_language_change_says_when_kept_scripts_stop_running() {
+    let mut s = Session::new(sample::interactive());
+    let layer = s.doc.timeline(0).layers[0].id.0;
+    s.execute("script.set", &json!({"layer": layer, "frame": 0, "text": "stop();"})).unwrap();
+    // Away from ActionScript 3.0, the script that ran no longer does, and the result says so.
+    let away = s.execute("script.set_language", &json!({"language": "actionscript1or2"})).unwrap();
+    assert_eq!((away["updated_scripts"].as_u64(), away["runs"].as_bool()), (Some(1), Some(false)));
+    assert!(away["note"].as_str().is_some_and(|n| n.contains("ActionScript 1.0 & 2.0")), "{away}");
+    // Back to ActionScript 3.0, it runs again: nothing to warn about.
+    let back = s.execute("script.set_language", &json!({"language": "actionscript3"})).unwrap();
+    assert_eq!((back["updated_scripts"].as_u64(), back["runs"].as_bool()), (Some(1), Some(true)));
+    assert!(back.get("note").is_none(), "{back}");
+}
+
+#[test]
 fn group_member_scripts_are_normalized_with_document_language() {
     use anicraft_doc::{Element, ElementId, Keyframe, Layer, LayerId, Timeline, actions::SourceScript};
     use std::sync::Arc;
@@ -121,6 +136,82 @@ fn group_member_scripts_are_normalized_with_document_language() {
     let ElementKind::Group { members } = &doc.timeline(0).layers[0].keyframes[0].elements[0].kind else { panic!("expected group") };
     let lang = members.layers[0].keyframes[0].script.as_ref().and_then(FrameScript::source).map(|s| s.language);
     assert_eq!(lang, Some(Language::ActionScript3));
+}
+
+/// A group whose one member layer keeps `script` at frame 0, with `inner` on that keyframe.
+fn group_with_script(doc: &mut anicraft_doc::Document, script: &str, language: Language, inner: Option<anicraft_doc::Element>) -> anicraft_doc::Element {
+    use anicraft_doc::{Element, ElementId, Keyframe, Layer, LayerId, Timeline, actions::SourceScript};
+    use std::sync::Arc;
+    let mut key = Keyframe::new(0, 1);
+    key.script = Some(FrameScript::Source(Arc::new(SourceScript::new(language, script))));
+    key.elements.extend(inner.map(Arc::new));
+    let mut layer = Layer::new(LayerId(doc.alloc_id()), "Inner");
+    layer.keyframes = vec![Arc::new(key)];
+    Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: Default::default(), color: Default::default(), kind: ElementKind::Group { members: Timeline { layers: vec![Arc::new(layer)] } } }
+}
+
+/// Every kept script inside the groups on `k`, however deep, with its language.
+fn group_scripts(k: &anicraft_doc::Keyframe, out: &mut Vec<(Language, String)>) {
+    for e in &k.elements {
+        if let ElementKind::Group { members } = &e.kind {
+            for k in members.layers.iter().flat_map(|l| &l.keyframes) {
+                out.extend(k.script.as_ref().and_then(FrameScript::source).map(|x| (x.language, x.text.clone())));
+                group_scripts(k, out);
+            }
+        }
+    }
+}
+
+#[test]
+fn pasted_frames_take_the_documents_language_inside_nested_groups() {
+    use std::sync::Arc;
+    let mut s = Session::new(sample::interactive());
+    s.execute("script.set_language", &json!({"language": "actionscript1or2"})).unwrap();
+    let layer = s.doc.timeline(0).layers[0].id.0;
+    let inner = group_with_script(&mut s.doc, "play();", Language::ActionScript1or2, None);
+    let outer = group_with_script(&mut s.doc, "stop();", Language::ActionScript1or2, Some(inner));
+    let l = Arc::make_mut(&mut s.doc.timeline_mut(0).layers[0]);
+    Arc::make_mut(&mut l.keyframes[0]).elements.push(Arc::new(outer));
+    s.execute("timeline.copy_frames", &json!({"layer": layer, "from": 0, "to": 0})).unwrap();
+
+    let mut dest = Session { frame_clipboard: s.frame_clipboard.clone(), ..Default::default() };
+    dest.execute("timeline.paste_frames", &json!({"frame": 0})).unwrap();
+    let mut scripts = Vec::new();
+    group_scripts(&dest.doc.timeline(0).layers[0].keyframes[0], &mut scripts);
+    assert_eq!(scripts.len(), 2, "both groups came with their scripts: {scripts:?}");
+    assert!(scripts.iter().all(|(l, _)| *l == dest.doc.script_language), "every pasted group script is in the document's language: {scripts:?}");
+}
+
+#[test]
+fn a_legacy_files_language_comes_from_the_scripts_that_survive_its_repair() {
+    use anicraft_doc::{Document, Keyframe, MAX_FRAME, actions::SourceScript};
+    use std::sync::Arc;
+    // A file from before the setting: an ActionScript 1.0 & 2.0 script at frame 1, and an
+    // ActionScript 3.0 one at `far`.
+    let load = |far: u32| {
+        let mut doc = Document::default();
+        let l = Arc::make_mut(&mut doc.timeline_mut(0).layers[0]);
+        let mut first = Keyframe::new(0, 1);
+        first.script = Some(FrameScript::Source(Arc::new(SourceScript::new(Language::ActionScript1or2, "stop();"))));
+        let mut later = Keyframe::new(far, 1);
+        later.script = Some(FrameScript::Source(Arc::new(SourceScript::new(Language::ActionScript3, "play();"))));
+        l.keyframes = vec![Arc::new(first), Arc::new(later)];
+        let mut raw: Value = serde_json::to_value(&doc).unwrap();
+        raw.as_object_mut().unwrap().remove("script_language");
+        let mut loaded: Document = serde_json::from_value(raw).unwrap();
+        loaded.sanitize();
+        loaded
+    };
+    // Past the last frame, the ActionScript 3.0 script is dropped on load: it doesn't decide.
+    let dropped = load(MAX_FRAME + 1);
+    assert_eq!(dropped.timeline(0).layers[0].keyframes.len(), 1, "the keyframe past the last frame is dropped");
+    assert_eq!(dropped.script_language, Language::ActionScript1or2);
+    let first = dropped.timeline(0).layers[0].keyframes[0].script.as_ref().and_then(FrameScript::source).map(|x| x.language);
+    assert_eq!(first, Some(Language::ActionScript1or2), "the script that stays keeps its language");
+    // Kept, it does: ActionScript 3.0 is preferred, as before.
+    let both = load(10);
+    assert_eq!(both.timeline(0).layers[0].keyframes.len(), 2);
+    assert_eq!(both.script_language, Language::ActionScript3);
 }
 
 #[test]

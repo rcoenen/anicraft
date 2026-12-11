@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
     let c = |id, label, menu, shortcut, params, mutates, run| CommandSpec { id, label, menu, shortcut, params, mutates, run };
     vec![
         c("script.set", "Set Frame Script", "", None, "{text?: the script, verbatim (\"\" clears; at most 1 MiB), language?: must match the document's script_language if passed, symbol?: id, layer?, frame?} keeps a script on the keyframe at the frame in the document's script language (it replaces actions there); ActionScript 3.0 in the subset runs in Test Movie and the HTML export, the rest is kept and not run (`runs`, `problems` say which)", true, set as crate::RunFn),
-        c("script.set_language", "Set Script Language", "", None, "{language: actionscript3|actionscript1or2|other} sets the document's script language and updates all kept frame scripts in one undo step", true, set_language),
+        c("script.set_language", "Set Script Language", "", None, "{language: actionscript3|actionscript1or2|other} sets the document's script language and updates all kept frame scripts in one undo step; `updated_scripts` is how many changed language, `runs` whether scripts in it run in Test Movie and the HTML export (only ActionScript 3.0 does), and `note` says when updated scripts no longer run", true, set_language),
         c("script.clear", "Clear Frame Script", "", None, "{symbol?, layer?, frame?} removes the keyframe's kept script (actions are left alone: actions.clear)", true, clear),
         c("script.list", "List Frame Scripts", "", None, "{text?: bool (default true)} every kept script in every scene and symbol, with its text, whether it runs and its problems, plus the document's script language, symbol linkage classes and the document class", false, list),
         c("script.check", "Check Frame Script", "", None, "{text: the script, language?: actionscript3|actionscript1or2|other (default: the document's script language)} whether it would run (the ActionScript 3.0 subset, ADR 0013), its problems with line and column, what is ignored, the names it takes from other frames of its timeline (`uses`), and what it compiles to (`steps`, `program`); changes nothing", false, check),
@@ -96,7 +96,14 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_language(s: &mut Session, p: &Value) -> Result<Value> {
     let lang = language(p)?.ok_or_else(|| EngineError::Param("param 'language' is required".into()))?;
     let updated = s.doc.set_script_language(lang);
-    Ok(json!({"language": lang.key(), "updated_scripts": updated}))
+    // Only ActionScript 3.0 runs (ADR 0013): scripts moved to another language are kept as text.
+    let runs = lang == Language::ActionScript3;
+    let mut v = json!({"language": lang.key(), "updated_scripts": updated, "runs": runs});
+    if !runs && updated > 0 {
+        let (scripts, they) = if updated == 1 { ("kept script is", "it doesn't") } else { ("kept scripts are", "they don't") };
+        v["note"] = json!(format!("{updated} {scripts} now {} and kept as text: {they} run in Test Movie or the HTML export, which run only ActionScript 3.0", lang.label()));
+    }
+    Ok(v)
 }
 
 fn set(s: &mut Session, p: &Value) -> Result<Value> {

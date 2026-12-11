@@ -1180,12 +1180,13 @@ impl App {
                     let n = v["updated_scripts"].as_u64().unwrap_or(0) as usize;
                     let msg = if n == 0 {
                         tr!("Script language set to {lang}", lang = lang)
-                    } else if self.s.doc.script_language == anicraft_engine::doc::actions::Language::ActionScript3 {
+                    } else if v["runs"].as_bool().unwrap_or(false) {
                         trn!("Script language set to {lang} ({n} script updated)", "Script language set to {lang} ({n} scripts updated)", n, lang = lang)
                     } else {
+                        // The scripts that were ActionScript 3.0 ran in Test Movie; now they don't.
                         trn!(
-                            "Script language set to {lang} ({n} script kept as text; only ActionScript 3.0 runs)",
-                            "Script language set to {lang} ({n} scripts kept as text; only ActionScript 3.0 runs)",
+                            "Script language set to {lang}: {n} script is kept as text and won't run in Test Movie (only ActionScript 3.0 runs)",
+                            "Script language set to {lang}: {n} scripts are kept as text and won't run in Test Movie (only ActionScript 3.0 runs)",
                             n,
                             lang = lang
                         )
@@ -5775,5 +5776,28 @@ mod file_dialog_tests {
         frame(&mut app);
         assert_eq!(app.s.path.as_deref(), Some(other.as_path()), "it opens once the question is answered");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod script_language_tests {
+    use super::App;
+    use serde_json::json;
+
+    /// The pickers (Properties, Publish Settings) run `script.set_language` through `App::run`:
+    /// the status line says how many scripts changed, and when they stop running.
+    #[test]
+    fn a_language_change_from_a_picker_says_when_scripts_stop_running() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::sample::interactive()), Some(std::path::PathBuf::from("unused.png")));
+        let layer = app.s.doc.timeline(0).layers[0].id.0;
+        app.run("script.set", json!({"layer": layer, "frame": 0, "text": "stop();"}));
+        let said = |app: &App| app.status.as_ref().filter(|s| !s.error).map(|s| s.text.clone()).unwrap_or_default();
+        app.run("script.set_language", json!({"language": "actionscript1or2"}));
+        let away = said(&app);
+        assert!(away.contains("1 script") && away.contains("Test Movie"), "{away}");
+        app.run("script.set_language", json!({"language": "actionscript3"}));
+        let back = said(&app);
+        assert!(back.contains("1 script") && !back.contains("Test Movie"), "{back}");
     }
 }
