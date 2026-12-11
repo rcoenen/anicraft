@@ -176,8 +176,12 @@ impl Ui {
     /// The tree's rows top down, as a screen reader meets them.
     fn items(&self) -> Vec<(NodeId, String, Node)> {
         let mut v: Vec<(NodeId, String, Node)> = self.nodes.iter().filter(|(_, n)| n.role() == Role::TreeItem).filter_map(|(id, n)| Some((*id, n.label()?.to_string(), n.clone()))).collect();
-        v.sort_by_key(|(_, _, n)| n.position_in_set());
+        v.sort_by(|a, b| a.2.bounds().map(|r| r.y0).partial_cmp(&b.2.bounds().map(|r| r.y0)).unwrap_or(std::cmp::Ordering::Equal));
         v
+    }
+
+    fn in_tree(&self) -> bool {
+        self.focus.and_then(|id| self.nodes.get(&id)).is_some_and(|n| n.role() == Role::TreeItem)
     }
 
     fn row(&self, contains: &str) -> NodeId {
@@ -221,6 +225,15 @@ fn the_tree_is_exposed_with_roles_levels_and_state_and_the_highlight_follows_the
     assert!(show.2.is_expanded().is_none(), "a script is not expandable");
     let symbol_script = items.iter().find(|(_, l, _)| l.ends_with("frame 13")).expect("a symbol's script row");
     assert_eq!(symbol_script.2.level(), Some(3), "symbols are a level down, under the Symbols group");
+    // A row's place is counted among the rows of its group, from zero (AccessKit's count).
+    for (_, l, n) in &items {
+        assert!(n.position_in_set().zip(n.size_of_set()).is_some_and(|(at, of)| at < of), "{l}: {:?} of {:?}", n.position_in_set(), n.size_of_set());
+    }
+    assert_eq!((items[0].2.position_in_set(), items[1].2.position_in_set()), (Some(0), Some(0)), "a group and its first script both come first in their sets");
+    let top = items.iter().filter(|(_, _, n)| n.level() == Some(1)).count();
+    let symbols = items.iter().find(|(_, l, _)| l.starts_with("Symbols")).expect("the Symbols group");
+    assert_eq!(symbols.2.size_of_set(), Some(top), "the top-level rows are one set, not the whole list");
+    assert!(top < items.len());
     // The highlighted row is the script the timeline is on; it moves with the playhead and layer.
     assert_eq!(ui.selected().len(), 1, "the playhead is on the first script: {:?}", ui.selected());
     assert!(ui.selected()[0].contains("“menu”"));
@@ -336,4 +349,61 @@ fn down_reaches_rows_below_the_visible_window_and_the_list_scrolls_with_it() {
         at = now;
     }
     assert!(at.contains("frame 6"), "{at}: thirty rows down, past what a window of the list shows");
+}
+
+#[test]
+fn alt_f9_after_tab_into_the_tree_goes_to_the_editor() {
+    let mut ui = open_panel(movie());
+    // The keyboard on the panel's Frame tab, then Tab on until it is on the tree's row: no row
+    // was moved to or chosen first.
+    // (Other panels have a "Frame" too: the Actions panel's is the one just above the tree.)
+    let first = ui.items()[0].2.bounds().expect("the first row's bounds");
+    let frame_tab = ui
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.label() == Some("Frame"))
+        .filter_map(|(id, n)| n.bounds().filter(|b| b.y1 <= first.y0 && b.x0 < first.x1 && b.x1 > first.x0).map(|b| (*id, first.y0 - b.y1)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(id, _)| id)
+        .expect("the Actions panel's Frame tab");
+    ui.act(frame_tab, Action::Focus);
+    assert_eq!(ui.focused_label().as_deref(), Some("Frame"));
+    for _ in 0..20 {
+        if ui.in_tree() {
+            break;
+        }
+        ui.press(Key::Tab, Modifiers::NONE);
+    }
+    assert!(ui.in_tree(), "Tab reaches the tree: on {:?}", ui.focused_label());
+    ui.press(Key::F9, Modifiers::ALT);
+    assert_eq!(ui.focused_label().as_deref(), Some("Frame script"), "Alt+F9 from a row reached by Tab goes to the editor");
+    assert!(ui.app.panel_visible(crate::dock::Panel::Actions), "and is not taken for F9, which would close the panel");
+}
+
+#[test]
+fn alt_f9_stays_in_the_tree_when_the_frame_has_no_script_editor() {
+    let mut ui = open_panel(movie());
+    // The second scene's first keyframe holds no script, so the Frame tab draws no editor.
+    ui.app.run("scene.select", json!({"scene": 1}));
+    ui.app.run("timeline.goto", json!({"frame": 0}));
+    ui.settle();
+    assert!(ui.editor().is_none(), "no editor is drawn");
+    let stop = ui.items()[0].clone();
+    ui.act(stop.0, Action::Focus);
+    assert_eq!(ui.focused_label().as_deref(), Some(stop.1.as_str()));
+    ui.press(Key::F9, Modifiers::ALT);
+    assert_eq!(ui.focused_label().as_deref(), Some(stop.1.as_str()), "the keyboard is not sent to an editor that isn't there");
+}
+
+#[test]
+fn alt_f9_is_the_apps_again_once_the_tree_is_closed() {
+    let mut ui = open_panel(movie());
+    ui.act(ui.row("“menu”"), Action::Focus);
+    assert!(ui.in_tree());
+    // F9 closes the panel with the keyboard on a row; Alt+F9 is then the panel's key again.
+    ui.press(Key::F9, Modifiers::NONE);
+    assert!(!ui.app.panel_visible(crate::dock::Panel::Actions), "F9 closes the Actions panel");
+    ui.press(Key::F9, Modifiers::ALT);
+    assert!(ui.app.panel_visible(crate::dock::Panel::Actions), "Alt+F9 reaches the app and opens the panel");
+    assert!(!ui.in_tree(), "and reopening it does not move the keyboard into the tree: on {:?}", ui.focused_label());
 }

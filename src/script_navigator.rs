@@ -21,7 +21,7 @@ use anicraft_engine::doc::actions::FrameScript;
 use anicraft_engine::doc::{Document, Keyframe, LayerId, SymbolId, Timeline};
 use egui::{Id, Key, Modifiers, Role, Sense, Stroke, StrokeKind, WidgetInfo, pos2, vec2};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The timeline a script is on: a scene's (by its place in the movie) or a symbol's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -89,9 +89,11 @@ pub struct View {
     pending: Option<RowKey>,
     /// The script row the panel showed last frame, to scroll to it when it moves.
     shown: Option<RowKey>,
-    /// Alt+F9 was pressed with the keyboard in the tree: the app takes keys first, so it is
-    /// seen there and acted on when the tree is drawn.
-    hop: bool,
+    /// The pass the tree was last drawn in, and its rows' ids then: Alt+F9 is the tree's only
+    /// while a row it drew has the focus. (A closed panel, another tab or a folded Scripts
+    /// section draws no tree, so the key stays the app's.)
+    drawn: Option<u64>,
+    row_ids: Vec<Id>,
     /// The editor's id as the Frame tab last drew it: where Enter and Alt+F9 move focus.
     pub editor: Option<Id>,
 }
@@ -223,19 +225,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
     }
     let list = rows(&app.s.doc, &app.script_nav.closed);
     let ctx = ui.ctx().clone();
+    // Where the keyboard was in a tree that was not drawn since (the panel was closed, or showed
+    // something else) is forgotten, so reopening it never moves the focus.
+    let pass = ctx.cumulative_pass_nr();
+    if app.script_nav.drawn.is_none_or(|p| p.saturating_add(1) < pass) {
+        app.script_nav.cursor = None;
+        app.script_nav.pending = None;
+    }
+    app.script_nav.drawn = Some(pass);
     let tree_id = ui.make_persistent_id("script_nav");
     let id_of = |k: RowKey| tree_id.with(k);
+    app.script_nav.row_ids.clear();
+    app.script_nav.row_ids.extend(list.iter().map(|r| id_of(r.key())));
     let focused = list.iter().position(|r| ctx.memory(|m| m.has_focus(id_of(r.key()))));
     if focused.is_none() && app.script_nav.pending.is_none() {
         app.script_nav.cursor = None;
     }
-    // Alt+F9: between the tree and the editor, so the keyboard is never stuck in either.
-    let hop = std::mem::take(&mut app.script_nav.hop);
-    if hop || ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F9)) {
+    // Alt+F9: between the tree and the editor, so the keyboard is never stuck in either. (From a
+    // row `consume_keys` has usually taken it already.)
+    if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F9)) {
         if focused.is_some() {
-            if let Some(id) = app.script_nav.editor {
-                ctx.memory_mut(|m| m.request_focus(id));
-            }
+            to_editor(app, &ctx);
         } else if let Some(at) = stop_of(&list, app.script_nav.cursor, here) {
             let key = list[at].key();
             app.script_nav.cursor = Some(key);
@@ -247,6 +257,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
     let mut arrived = false;
     let mut act: Option<Act> = None;
     let scroll_to_shown = here != app.script_nav.shown;
+    let sets = sibling_sets(&list);
     app.script_nav.shown = here;
 
     ui.scope_builder(egui::UiBuilder::new().id_salt("script_nav_tree").sense(Sense::hover()), |ui| {
@@ -329,8 +340,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
                     if let Some(o) = open {
                         n.set_expanded(o);
                     }
-                    n.set_position_in_set(i + 1);
-                    n.set_size_of_set(list.len());
+                    // Its place among the rows of its group, which is what a screen reader reads.
+                    if let Some(&(at, of)) = sets.get(i) {
+                        n.set_position_in_set(at);
+                        n.set_size_of_set(of);
+                    }
                 });
                 if resp.has_focus() {
                     ui.painter().rect_stroke(rect.shrink(1.0), T.rc(), Stroke::new(2.0, T.accent), StrokeKind::Inside);
@@ -414,12 +428,50 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
     }
 }
 
-/// Before the app's own shortcuts, which would take Alt+F9 for F9 (the Actions panel): with the
-/// keyboard in the tree the key is the hop to the editor.
+/// Before the app's own shortcuts, which would take Alt+F9 for F9 (the Actions panel): while a
+/// row of the tree drawn last pass has the focus, the key is the hop to the editor. Otherwise
+/// (no tree on screen, or the keyboard elsewhere) it is left to the app.
 pub fn consume_keys(app: &mut App, ctx: &egui::Context) {
-    if app.script_nav.cursor.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F9)) {
-        app.script_nav.hop = true;
+    let nav = &app.script_nav;
+    let drawn = nav.drawn.is_some_and(|p| p.saturating_add(1) >= ctx.cumulative_pass_nr());
+    let in_tree = drawn && ctx.memory(|m| m.focused()).is_some_and(|f| nav.row_ids.contains(&f));
+    if in_tree && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F9)) {
+        to_editor(app, ctx);
     }
+}
+
+/// Moves the keyboard from the tree to the script editor, if the Frame tab drew one last pass.
+/// A keyframe that holds actions has none: the keyboard stays on its row, and the status bar
+/// says why.
+fn to_editor(app: &mut App, ctx: &egui::Context) {
+    match app.script_nav.editor.filter(|id| ctx.read_response(*id).is_some()) {
+        Some(id) => ctx.memory_mut(|m| m.request_focus(id)),
+        None => app.status_ok(tr!("The frame shown has no script editor; the keyboard stays in the script list")),
+    }
+}
+
+/// Each row's place among the rows of its group (zero-based, as AccessKit counts) and how many
+/// rows that group shows: a screen reader reads them as "2 of 5" within the group.
+fn sibling_sets(rows: &[Row]) -> Vec<(usize, usize)> {
+    let mut parents: Vec<Option<usize>> = Vec::with_capacity(rows.len());
+    let mut open: Vec<usize> = Vec::new();
+    for (i, r) in rows.iter().enumerate() {
+        while open.last().and_then(|p| rows.get(*p)).is_some_and(|p| p.depth() >= r.depth()) {
+            open.pop();
+        }
+        parents.push(open.last().copied());
+        open.push(i);
+    }
+    let mut size: HashMap<Option<usize>, usize> = HashMap::new();
+    let at: Vec<usize> = parents
+        .iter()
+        .map(|p| {
+            let n = size.entry(*p).or_default();
+            *n += 1;
+            *n - 1
+        })
+        .collect();
+    at.into_iter().zip(&parents).map(|(at, p)| (at, size.get(p).copied().unwrap_or(1))).collect()
 }
 
 /// The row that is the tree's one Tab stop: where the keyboard is, else the highlighted script,
