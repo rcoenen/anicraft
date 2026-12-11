@@ -25,17 +25,22 @@ pub fn parse_button_handlers(src: &str) -> Result<Vec<ParsedButtonHandler>, Stri
             return Err(format!("line {}: expected 'on (...)' handler", p.line()));
         }
         p.expect(Tok::LParen)?;
+        // SWF v19 BUTTONCONDACTION condition bits, as the little-endian u16 the exporter writes:
+        // first byte (MSB first) CondIdleToOverDown .. CondIdleToOverUp is bits 7..0; second byte
+        // is CondKeyPress UB[7] (bits 15..9) then CondOverDownToIdle (bit 8).
         let mut flags = 0u16;
         loop {
             let ev = p.expect_ident()?;
             match ev.as_str() {
-                "press" => flags |= 1 << 2,
-                "release" => flags |= 1 << 3,
-                "releaseOutside" => flags |= 1 << 4,
-                "rollOver" => flags |= 1 << 0,
-                "rollOut" => flags |= 1 << 1,
-                "dragOver" => flags |= 1 << 7,
-                "dragOut" => flags |= 1 << 5,
+                "rollOver" => flags |= 1 << 0,       // IdleToOverUp
+                "rollOut" => flags |= 1 << 1,        // OverUpToIdle
+                "press" => flags |= 1 << 2,          // OverUpToOverDown
+                "release" => flags |= 1 << 3,        // OverDownToOverUp
+                "releaseOutside" => flags |= 1 << 6, // OutDownToIdle
+                // Pressed outside, then over: OutDownToOverDown, or IdleToOverDown for menu buttons.
+                "dragOver" => flags |= (1 << 5) | (1 << 7),
+                // Pressed over, then out: OverDownToOutDown, or OverDownToIdle for menu buttons.
+                "dragOut" => flags |= (1 << 4) | (1 << 8),
                 "keyPress" => {
                     let key = p.expect_str()?;
                     let code = key_press_code(&key);
@@ -188,7 +193,8 @@ pub fn parse_as2_class(src: &str) -> Result<As2Class, String> {
             loop {
                 let vname = p.expect_ident()?;
                 p.skip_type_annotation();
-                let init = if p.eat(Tok::Eq) { Some(p.parse_expr()?) } else { None };
+                // An assignment expression: a comma here starts the next declaration.
+                let init = if p.eat(Tok::Eq) { Some(p.parse_assign()?) } else { None };
                 fields.push(As2Field { name: vname, is_static, init });
                 if !p.eat(Tok::Comma) {
                     break;
@@ -730,14 +736,17 @@ impl Parser {
                     }
                 }
                 let args = if *self.peek() == Tok::LParen { self.parse_arg_list()? } else { Vec::new() };
-                Ok(Expr::New { callee: Box::new(callee), args })
+                // `new Foo().bar`, `new Foo()[0]`, `new Foo().go()`: postfixes apply to the new object.
+                self.parse_postfix_from(Expr::New { callee: Box::new(callee), args })
             }
-            _ => self.parse_postfix(),
+            _ => {
+                let primary = self.parse_primary()?;
+                self.parse_postfix_from(primary)
+            }
         }
     }
 
-    fn parse_postfix(&mut self) -> Result<Expr, String> {
-        let mut expr = self.parse_primary()?;
+    fn parse_postfix_from(&mut self, mut expr: Expr) -> Result<Expr, String> {
         loop {
             if self.eat(Tok::Dot) {
                 let prop = self.expect_ident()?;
@@ -837,5 +846,63 @@ impl Parser {
             }
             other => Err(format!("line {}: unexpected token {other:?}", self.line())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_as2_class, parse_button_handlers, parse_program};
+    use crate::ast::{Expr, Stmt};
+
+    fn button_flags(event: &str) -> u16 {
+        parse_button_handlers(&format!("on ({event}) {{}}")).unwrap()[0].cond_flags
+    }
+
+    // SWF v19 BUTTONCONDACTION, read as the little-endian u16 the exporter writes: bit 0
+    // CondIdleToOverUp .. bit 7 CondIdleToOverDown, bit 8 CondOverDownToIdle, bits 9-15 CondKeyPress.
+    const OVER_DOWN_TO_OUT_DOWN: u16 = 1 << 4;
+    const OUT_DOWN_TO_OVER_DOWN: u16 = 1 << 5;
+    const OUT_DOWN_TO_IDLE: u16 = 1 << 6;
+
+    #[test]
+    fn button_events_set_the_transitions_the_spec_names() {
+        let release_outside = button_flags("releaseOutside");
+        let drag_over = button_flags("dragOver");
+        let drag_out = button_flags("dragOut");
+        assert_ne!(release_outside & OUT_DOWN_TO_IDLE, 0, "releaseOutside is OutDown -> Idle");
+        assert_ne!(drag_over & OUT_DOWN_TO_OVER_DOWN, 0, "dragOver is OutDown -> OverDown");
+        assert_ne!(drag_out & OVER_DOWN_TO_OUT_DOWN, 0, "dragOut is OverDown -> OutDown");
+        assert_eq!(release_outside & drag_over, 0);
+        assert_eq!(release_outside & drag_out, 0);
+        assert_eq!(drag_over & drag_out, 0);
+    }
+
+    #[test]
+    fn key_press_is_only_the_key_code_in_the_top_seven_bits() {
+        let flags = button_flags("keyPress \"<Enter>\"");
+        assert_eq!(flags >> 9, 13);
+        assert_eq!(flags & 0x1FF, 0, "no transition bit (bit 8 is CondOverDownToIdle) is set by keyPress");
+    }
+
+    #[test]
+    fn class_var_list_declares_each_field_with_its_own_initializer() {
+        let class = parse_as2_class("class A { var a = 1, b = 2; }").unwrap();
+        let names: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(class.fields.iter().all(|f| matches!(f.init, Some(Expr::Number(_)))));
+    }
+
+    #[test]
+    fn member_index_and_call_postfixes_apply_to_a_new_expression() {
+        let member = parse_program("x = new Foo().bar;").unwrap();
+        let Stmt::Expr(Expr::Assign { value, .. }) = &member[0] else { panic!("{member:?}") };
+        assert!(matches!(value.as_ref(), Expr::Member { object, .. } if matches!(object.as_ref(), Expr::New { .. })));
+
+        let index = parse_program("x = new Foo()[0];").unwrap();
+        let Stmt::Expr(Expr::Assign { value, .. }) = &index[0] else { panic!("{index:?}") };
+        assert!(matches!(value.as_ref(), Expr::Index { object, .. } if matches!(object.as_ref(), Expr::New { .. })));
+
+        let call = parse_program("new Foo(1).go(2);").unwrap();
+        assert!(matches!(&call[0], Stmt::Expr(Expr::Call { callee, .. }) if matches!(callee.as_ref(), Expr::Member { .. })));
     }
 }

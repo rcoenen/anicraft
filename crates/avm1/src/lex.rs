@@ -117,17 +117,51 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 while i < bytes.len() && bytes[i] != quote {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         i += 1;
-                        match bytes[i] {
-                            b'n' => s.push('\n'),
-                            b'r' => s.push('\r'),
-                            b't' => s.push('\t'),
-                            b'\\' => s.push('\\'),
-                            b'"' => s.push('"'),
-                            b'\'' => s.push('\''),
-                            b'0' => s.push('\0'),
-                            other => s.push(other as char),
-                        }
-                        i += 1;
+                        let esc = src[i..].chars().next().unwrap_or('\\');
+                        i += esc.len_utf8();
+                        let ch = match esc {
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            'b' => '\u{8}',
+                            'f' => '\u{c}',
+                            'x' => match hex_value(bytes, i, 2) {
+                                Some(v) => {
+                                    i += 2;
+                                    char::from_u32(v).unwrap_or('\u{fffd}')
+                                }
+                                None => 'x',
+                            },
+                            'u' => match hex_value(bytes, i, 4) {
+                                Some(v) => {
+                                    i += 4;
+                                    char::from_u32(v).unwrap_or('\u{fffd}')
+                                }
+                                None => 'u',
+                            },
+                            '0'..='7' => {
+                                // Octal byte escape: up to three digits, at most \377.
+                                let mut v = u32::from(esc) - u32::from('0');
+                                let mut digits = 1;
+                                while digits < 3
+                                    && i < bytes.len()
+                                    && (b'0'..=b'7').contains(&bytes[i])
+                                    && v * 8 + u32::from(bytes[i] - b'0') <= 0o377
+                                {
+                                    v = v * 8 + u32::from(bytes[i] - b'0');
+                                    i += 1;
+                                    digits += 1;
+                                }
+                                char::from_u32(v).unwrap_or('\u{fffd}')
+                            }
+                            '\n' | '\r' => {
+                                line += 1;
+                                esc
+                            }
+                            // `\\`, `\"`, `\'` and any other escaped character stand for themselves.
+                            other => other,
+                        };
+                        s.push(ch);
                     } else {
                         let ch = src[i..].chars().next().unwrap_or('\0');
                         if ch == '\n' || ch == '\r' {
@@ -278,4 +312,34 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
     }
     out.push(Token { kind: Tok::Eof, line });
     Ok(out)
+}
+
+/// The value of the `n` hex digits at `bytes[at..]`, or `None` if any is missing or not hex.
+fn hex_value(bytes: &[u8], at: usize, n: usize) -> Option<u32> {
+    let digits = bytes.get(at..at + n)?;
+    digits.iter().try_fold(0u32, |acc, &b| Some(acc * 16 + char::from(b).to_digit(16)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Tok, tokenize};
+
+    fn string(src: &str) -> String {
+        match &tokenize(src).unwrap()[0].kind {
+            Tok::Str(s) => s.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unicode_and_hex_escapes_decode_to_their_characters() {
+        assert_eq!(string(r#""\u0041\u00e9""#), "A\u{e9}");
+        assert_eq!(string(r#""\x41\x7e""#), "A~");
+    }
+
+    #[test]
+    fn unknown_escapes_keep_the_character_even_outside_ascii() {
+        assert_eq!(string(r#""\q""#), "q");
+        assert_eq!(string("\"\\\u{e9}t\""), "\u{e9}t");
+    }
 }

@@ -10,6 +10,8 @@ pub mod bytecode;
 mod codegen;
 mod lex;
 mod parse;
+#[cfg(test)]
+mod test_vm;
 pub mod verify;
 
 /// One compiled `on (...) { ... }` handler for `DefineButton2` (`BUTTONCONDACTION`).
@@ -35,7 +37,7 @@ pub struct ClipHandler {
 /// Compile an AS1/AS2 frame script into verified AVM1 bytecode (for `DoAction` tag 12).
 pub fn compile_frame_script(source: &str) -> Result<Vec<u8>, String> {
     let stmts = parse::parse_program(source)?;
-    let bytes = codegen::compile_stmts(&stmts);
+    let bytes = codegen::compile_stmts(&stmts)?;
     let issues = verify::verify(&bytes);
     if !issues.is_empty() {
         return Err(format!("AVM1 verification failed: {}", issues.join("; ")));
@@ -48,7 +50,7 @@ pub fn compile_button_handlers(source: &str) -> Result<Vec<ButtonHandler>, Strin
     let handlers = parse::parse_button_handlers(source)?;
     let mut out = Vec::with_capacity(handlers.len());
     for h in handlers {
-        let actions = codegen::compile_stmts(&h.body);
+        let actions = codegen::compile_stmts(&h.body)?;
         let issues = verify::verify(&actions);
         if !issues.is_empty() {
             return Err(format!("AVM1 button handler verification failed: {}", issues.join("; ")));
@@ -63,7 +65,7 @@ pub fn compile_clip_handlers(source: &str) -> Result<Vec<ClipHandler>, String> {
     let handlers = parse::parse_clip_handlers(source)?;
     let mut out = Vec::with_capacity(handlers.len());
     for h in handlers {
-        let actions = codegen::compile_stmts(&h.body);
+        let actions = codegen::compile_stmts(&h.body)?;
         let issues = verify::verify(&actions);
         if !issues.is_empty() {
             return Err(format!("AVM1 clip handler verification failed: {}", issues.join("; ")));
@@ -79,7 +81,7 @@ pub fn compile_clip_handlers(source: &str) -> Result<Vec<ClipHandler>, String> {
 pub fn compile_as2_class(source: &str) -> Result<(String, Vec<u8>), String> {
     let class = parse::parse_as2_class(source)?;
     let name = class.name.clone();
-    let actions = codegen::compile_class(&class);
+    let actions = codegen::compile_class(&class)?;
     let issues = verify::verify(&actions);
     if !issues.is_empty() {
         return Err(format!("AVM1 class verification failed: {}", issues.join("; ")));

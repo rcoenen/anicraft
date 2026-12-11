@@ -87,12 +87,19 @@ pub struct BranchPatch {
     after_instr: usize,
 }
 
+/// Largest payload a sized action record can carry (its length field is a `u16`).
+const MAX_PAYLOAD: usize = u16::MAX as usize;
+
 /// Builds an AVM1 bytecode sequence with a deduplicated string constant pool.
 #[derive(Default)]
 pub struct Emitter {
     pool: Vec<String>,
     pool_idx: HashMap<String, u16>,
+    /// Size of the `ActionConstantPool` payload `pool` encodes to (count field plus C strings).
+    pool_bytes: usize,
     buf: Vec<u8>,
+    /// First encoding limit the script ran into; [`Emitter::finish`] reports it.
+    error: Option<String>,
 }
 
 impl Emitter {
@@ -105,15 +112,29 @@ impl Emitter {
         self.buf.len()
     }
 
-    pub fn intern(&mut self, s: &str) -> u16 {
+    /// The pool index of `s`, adding it when the pool still has room. `None` when the pool is
+    /// full: its count is a `u16` and its whole payload must fit one action record.
+    fn intern(&mut self, s: &str) -> Option<u16> {
         if let Some(&idx) = self.pool_idx.get(s) {
-            return idx;
+            return Some(idx);
         }
-        let idx = self.pool.len() as u16;
+        let idx = u16::try_from(self.pool.len()).ok().filter(|&i| i < u16::MAX)?;
+        let count_field = if self.pool.is_empty() { 2 } else { 0 };
+        let added = count_field + cstr_len(s);
+        if self.pool_bytes + added > MAX_PAYLOAD {
+            return None;
+        }
+        self.pool_bytes += added;
         let owned = s.to_string();
         self.pool.push(owned.clone());
         self.pool_idx.insert(owned, idx);
-        idx
+        Some(idx)
+    }
+
+    fn fail(&mut self, message: String) {
+        if self.error.is_none() {
+            self.error = Some(message);
+        }
     }
 
     /// Emit a single-byte opcode (`< 0x80`).
@@ -123,32 +144,37 @@ impl Emitter {
     }
 
     /// Emit a sized action record (`>= 0x80`) with a `u16` little-endian length prefix.
+    /// A payload longer than a `u16` cannot be encoded: the emitter records an error instead.
     pub fn action(&mut self, code: u8, payload: &[u8]) {
         debug_assert!(code >= 0x80);
+        if payload.len() > MAX_PAYLOAD {
+            self.fail(format!(
+                "AVM1 action {code:#04x} needs a {}-byte payload; an action record holds at most {MAX_PAYLOAD}",
+                payload.len()
+            ));
+            return;
+        }
         self.buf.push(code);
         self.buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
         self.buf.extend_from_slice(payload);
     }
 
+    /// Push a string from the constant pool, or as an inline literal once the pool is full.
     pub fn push_str(&mut self, s: &str) {
-        if self.pool.len() < 65000 {
-            let idx = self.intern(s);
-            if idx < 256 {
-                self.action(OP_PUSH, &[8, idx as u8]); // Constant8
-            } else {
-                let le = idx.to_le_bytes();
-                self.action(OP_PUSH, &[9, le[0], le[1]]); // Constant16
-            }
-        } else {
-            let mut payload = Vec::with_capacity(s.len() + 2);
-            payload.push(0); // String literal
-            for &b in s.as_bytes() {
-                if b != 0 {
-                    payload.push(b);
+        match self.intern(s) {
+            Some(idx) => match u8::try_from(idx) {
+                Ok(small) => self.action(OP_PUSH, &[8, small]), // Constant8
+                Err(_) => {
+                    let le = idx.to_le_bytes();
+                    self.action(OP_PUSH, &[9, le[0], le[1]]); // Constant16
                 }
+            },
+            None => {
+                let mut payload = Vec::with_capacity(s.len() + 2);
+                payload.push(0); // String literal
+                write_cstr(&mut payload, s);
+                self.action(OP_PUSH, &payload);
             }
-            payload.push(0);
-            self.action(OP_PUSH, &payload);
         }
     }
 
@@ -268,37 +294,50 @@ impl Emitter {
     }
 
     /// Finish a top-level AVM1 action stream: prepend `ActionConstantPool` (if non-empty) and
-    /// append `OP_END` (`0x00`).
-    pub fn finish(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.buf.len() + 64);
+    /// append `OP_END` (`0x00`). Fails when any part of the script exceeded an encoding limit.
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let mut out = Vec::with_capacity(self.buf.len() + self.pool_bytes + 4);
         if !self.pool.is_empty() {
-            let mut pool_payload = Vec::new();
-            pool_payload.extend_from_slice(&(self.pool.len() as u16).to_le_bytes());
+            let mut pool_payload = Vec::with_capacity(self.pool_bytes);
+            let count = u16::try_from(self.pool.len()).map_err(|_| "AVM1 constant pool has too many entries".to_string())?;
+            pool_payload.extend_from_slice(&count.to_le_bytes());
             for s in &self.pool {
                 write_cstr(&mut pool_payload, s);
             }
-            if pool_payload.len() <= u16::MAX as usize {
-                out.push(OP_CONSTANT_POOL);
-                out.extend_from_slice(&(pool_payload.len() as u16).to_le_bytes());
-                out.extend_from_slice(&pool_payload);
-            }
+            let len = u16::try_from(pool_payload.len()).map_err(|_| "AVM1 constant pool exceeds 64 KiB".to_string())?;
+            out.push(OP_CONSTANT_POOL);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&pool_payload);
         }
         out.extend_from_slice(&self.buf);
         out.push(OP_END);
-        out
+        Ok(out)
     }
 
     /// Access the constant pool (used so nested function bodies share the outer constant pool).
     pub fn share_pool_from(&mut self, other: &Emitter) {
         self.pool = other.pool.clone();
         self.pool_idx = other.pool_idx.clone();
+        self.pool_bytes = other.pool_bytes;
     }
 
-    /// Merge newly interned constants back from a child emitter into `self`.
+    /// Merge newly interned constants, and any encoding error, back from a child emitter into `self`.
     pub fn merge_pool_from(&mut self, child: Emitter) {
         self.pool = child.pool;
         self.pool_idx = child.pool_idx;
+        self.pool_bytes = child.pool_bytes;
+        if let Some(e) = child.error {
+            self.fail(e);
+        }
     }
+}
+
+/// Encoded length of `s` as a C string: its bytes without interior NULs, plus the terminator.
+fn cstr_len(s: &str) -> usize {
+    s.bytes().filter(|&b| b != 0).count() + 1
 }
 
 fn write_cstr(out: &mut Vec<u8>, s: &str) {

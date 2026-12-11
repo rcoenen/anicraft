@@ -14,9 +14,24 @@ use crate::bytecode::{
     OP_TOGGLE_QUALITY, OP_TO_INTEGER, OP_TO_NUMBER, OP_TRACE, OP_TYPEOF,
 };
 
+/// What a `break` / `continue` jumps out of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtxKind {
+    Loop,
+    /// A `switch` takes `break` but not `continue`; it keeps its switched value on the stack.
+    Switch,
+}
+
 struct LoopCtx {
+    kind: CtxKind,
     breaks: Vec<BranchPatch>,
     continues: Vec<BranchPatch>,
+}
+
+impl LoopCtx {
+    fn new(kind: CtxKind) -> Self {
+        LoopCtx { kind, breaks: Vec::new(), continues: Vec::new() }
+    }
 }
 
 struct ClassScope {
@@ -33,7 +48,7 @@ struct Compiler {
     locals: HashSet<String>,
 }
 
-pub fn compile_stmts(stmts: &[Stmt]) -> Vec<u8> {
+pub fn compile_stmts(stmts: &[Stmt]) -> Result<Vec<u8>, String> {
     let mut c = Compiler { em: Emitter::new(), loops: Vec::new(), class_scope: None, locals: HashSet::new() };
     for s in stmts {
         c.stmt(s);
@@ -41,7 +56,7 @@ pub fn compile_stmts(stmts: &[Stmt]) -> Vec<u8> {
     c.em.finish()
 }
 
-pub fn compile_class(class: &As2Class) -> Vec<u8> {
+pub fn compile_class(class: &As2Class) -> Result<Vec<u8>, String> {
     let mut instance_members = HashSet::new();
     let mut static_members = HashSet::new();
     for f in &class.fields {
@@ -245,9 +260,9 @@ impl Compiler {
                 self.expr(cond);
                 self.em.op(OP_NOT);
                 let exit = self.em.emit_if();
-                self.loops.push(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                self.loops.push(LoopCtx::new(CtxKind::Loop));
                 self.stmt(body);
-                let ctx = self.loops.pop().unwrap_or(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                let ctx = self.loops.pop().unwrap_or(LoopCtx::new(CtxKind::Loop));
                 for cp in ctx.continues {
                     self.em.patch_branch_to(cp, start);
                 }
@@ -259,9 +274,9 @@ impl Compiler {
             }
             Stmt::DoWhile { body, cond } => {
                 let start = self.em.pos();
-                self.loops.push(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                self.loops.push(LoopCtx::new(CtxKind::Loop));
                 self.stmt(body);
-                let ctx = self.loops.pop().unwrap_or(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                let ctx = self.loops.pop().unwrap_or(LoopCtx::new(CtxKind::Loop));
                 let cond_pos = self.em.pos();
                 for cp in ctx.continues {
                     self.em.patch_branch_to(cp, cond_pos);
@@ -283,9 +298,9 @@ impl Compiler {
                     self.em.op(OP_NOT);
                     self.em.emit_if()
                 });
-                self.loops.push(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                self.loops.push(LoopCtx::new(CtxKind::Loop));
                 self.stmt(body);
-                let ctx = self.loops.pop().unwrap_or(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                let ctx = self.loops.pop().unwrap_or(LoopCtx::new(CtxKind::Loop));
                 let upd_pos = self.em.pos();
                 for cp in ctx.continues {
                     self.em.patch_branch_to(cp, upd_pos);
@@ -318,22 +333,33 @@ impl Compiler {
                 } else {
                     self.em.op(OP_SET_VARIABLE);
                 }
-                self.loops.push(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                self.loops.push(LoopCtx::new(CtxKind::Loop));
                 self.stmt(body);
-                let ctx = self.loops.pop().unwrap_or(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                let ctx = self.loops.pop().unwrap_or(LoopCtx::new(CtxKind::Loop));
                 for cp in ctx.continues {
                     self.em.patch_branch_to(cp, loop_start);
                 }
                 self.em.emit_jump_to(loop_start);
-                self.em.patch_branch(exit);
-                self.em.op(OP_POP); // pop null sentinel
-                for bp in ctx.breaks {
-                    self.em.patch_branch(bp);
+                if !ctx.breaks.is_empty() {
+                    // A `break` leaves the unvisited names above the null terminator: drop them.
+                    let drain = self.em.pos();
+                    for bp in ctx.breaks {
+                        self.em.patch_branch_to(bp, drain);
+                    }
+                    self.em.op(OP_PUSH_DUPLICATE);
+                    self.em.push_null();
+                    self.em.op(OP_EQUALS2);
+                    let drained = self.em.emit_if();
+                    self.em.op(OP_POP);
+                    self.em.emit_jump_to(drain);
+                    self.em.patch_branch(drained);
                 }
+                self.em.patch_branch(exit);
+                self.em.op(OP_POP); // pop null terminator
             }
             Stmt::Switch { expr, cases } => {
                 self.expr(expr);
-                self.loops.push(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                self.loops.push(LoopCtx::new(CtxKind::Switch));
                 let mut body_patches = Vec::with_capacity(cases.len());
                 let mut default_idx = None;
                 for (i, (label, _)) in cases.iter().enumerate() {
@@ -363,7 +389,7 @@ impl Compiler {
                 } else {
                     self.em.patch_branch_to(default_or_end, end);
                 }
-                let ctx = self.loops.pop().unwrap_or(LoopCtx { breaks: Vec::new(), continues: Vec::new() });
+                let ctx = self.loops.pop().unwrap_or(LoopCtx::new(CtxKind::Switch));
                 for bp in ctx.breaks {
                     self.em.patch_branch(bp);
                 }
@@ -384,9 +410,15 @@ impl Compiler {
                 }
             }
             Stmt::Continue => {
-                let p = self.em.emit_jump();
-                if let Some(ctx) = self.loops.last_mut() {
-                    ctx.continues.push(p);
+                // `continue` skips any `switch` between it and its loop: pop each switched value.
+                if let Some(loop_idx) = self.loops.iter().rposition(|c| c.kind == CtxKind::Loop) {
+                    for _ in loop_idx + 1..self.loops.len() {
+                        self.em.op(OP_POP);
+                    }
+                    let p = self.em.emit_jump();
+                    if let Some(ctx) = self.loops.get_mut(loop_idx) {
+                        ctx.continues.push(p);
+                    }
                 }
             }
             Stmt::Function { name, params, body } => {
@@ -1008,5 +1040,57 @@ mod tests {
         assert!(bytes.contains(&0x27), "OP_START_DRAG");
         assert!(bytes.contains(&0x28), "OP_END_DRAG");
         assert!(bytes.contains(&0x25), "OP_REMOVE_SPRITE");
+    }
+
+    fn run(src: &str) -> crate::test_vm::Run {
+        let bytes = compile_frame_script(src).unwrap();
+        crate::test_vm::run(&bytes, 100_000).unwrap()
+    }
+
+    #[test]
+    fn continue_inside_switch_continues_the_enclosing_loop() {
+        let r = run(r#"
+            var out = "";
+            for (var i = 0; i < 4; i++) {
+                switch (i) {
+                    case 1: continue;
+                    default: out += i;
+                }
+                out += ";";
+            }
+            trace(out);
+        "#);
+        assert_eq!(r.traces, vec!["0;2;3;".to_string()]);
+        assert!(r.stack.is_empty(), "continue out of a switch must pop the switched value: {:?}", r.stack);
+    }
+
+    #[test]
+    fn for_in_visits_every_key_and_break_leaves_the_stack_balanced() {
+        let r = run(r#"
+            var o = {a: 1, b: 2, c: 3};
+            var c = 0;
+            for (var k in o) { c++; }
+            trace(c);
+            var n = 0;
+            for (var k2 in o) { n++; break; }
+            trace(n);
+        "#);
+        assert_eq!(r.traces, vec!["3".to_string(), "1".to_string()]);
+        assert!(r.stack.is_empty(), "break out of for..in must drop the unvisited names: {:?}", r.stack);
+    }
+
+    #[test]
+    fn constant_pool_overflow_never_leaves_dangling_constant_references() {
+        // ~100 KiB of distinct strings: far more than one ActionConstantPool (u16 length) can hold.
+        let strings: Vec<String> = (0..1000).map(|i| format!("{i:04}{}", "x".repeat(96))).collect();
+        let src: String = strings.iter().map(|s| format!("trace(\"{s}\");\n")).collect();
+        let r = run(&src);
+        assert_eq!(r.traces, strings);
+    }
+
+    #[test]
+    fn a_string_too_long_for_any_push_is_an_error_not_a_corrupt_script() {
+        let src = format!("trace(\"{}\");", "a".repeat(70_000));
+        assert!(compile_frame_script(&src).is_err());
     }
 }
