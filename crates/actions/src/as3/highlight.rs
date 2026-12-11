@@ -91,9 +91,11 @@ pub fn spans(src: &str) -> Vec<Span> {
                     at += d.len_utf8();
                 }
             }
+            member_next = false;
             Kind::String
         } else if c.is_ascii_digit() || (c == '.' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit)) {
             at = number_end(src, at);
+            member_next = false;
             Kind::Number
         } else if ident_start(c) {
             let from = at;
@@ -116,10 +118,15 @@ pub fn spans(src: &str) -> Vec<Span> {
             member_next = false;
             kind
         } else {
-            // Anything else is plain. A dot makes the next name a member; any other
-            // non-space character ends that.
+            // Anything else is plain. A lone dot makes the next name a member, even across
+            // white space (`hero. x`); a dot in a run is not member access: `...` is a rest
+            // parameter and `..` reaches XML descendants, whose names are element names rather
+            // than the members we know. Any other non-space character ends it.
             if c == '.' {
-                member_next = true;
+                let bytes = src.as_bytes();
+                let after_dot = start.checked_sub(1).and_then(|i| bytes.get(i)) == Some(&b'.');
+                let before_dot = bytes.get(start + 1) == Some(&b'.');
+                member_next = !after_dot && !before_dot;
             } else if !c.is_whitespace() {
                 member_next = false;
             }
@@ -569,6 +576,23 @@ mod tests {
         assert_eq!(coloured("Event.ENTER_FRAME"), [(Kind::Builtin, "Event"), (Kind::Builtin, "ENTER_FRAME")]);
         // A name after a dot that isn't known stays plain, as do names of our own.
         assert!(coloured("hero.custom").is_empty());
+    }
+
+    #[test]
+    fn only_a_member_access_dot_colours_the_next_name() {
+        // A member access, with or without white space around the dot.
+        assert_eq!(coloured("obj.length"), [(Kind::Builtin, "length")]);
+        assert_eq!(coloured("obj . length"), [(Kind::Builtin, "length")]);
+        // A string or a number between the dot and the name ends the member access.
+        assert_eq!(coloured("obj. 'a' x"), [(Kind::String, "'a'")]);
+        assert_eq!(coloured("obj. 1 x"), [(Kind::Number, "1")]);
+        // Dots inside a string or a number never start one.
+        assert_eq!(coloured("\"a.b\" x"), [(Kind::String, "\"a.b\"")]);
+        assert_eq!(coloured("1.5 x"), [(Kind::Number, "1.5")]);
+        // A rest parameter and an XML descendant name are not members.
+        assert_eq!(coloured("function f(...x) {}"), [(Kind::Keyword, "function")]);
+        assert!(coloured("xml..length").is_empty());
+        assert_eq!(coloured("1..x"), [(Kind::Number, "1")]);
     }
 
     #[test]
