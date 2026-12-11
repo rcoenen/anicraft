@@ -1726,6 +1726,12 @@ fn multi_scene_and_large_library_media_class_references_import() {
     c.extend_from_slice(&utf16("Page 2"));
     c.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0x07]);
     c.extend_from_slice(&utf16("Scene 2"));
+    // A third scene the same way: the scan resumes just past the second's label, so each
+    // scene is found once, in order.
+    c.extend_from_slice(&[0x01, 0x80, 0x17, 0x06]);
+    c.extend_from_slice(&utf16("Page 3"));
+    c.extend_from_slice(&[0xFF, 0xFE, 0xFF, 0x07]);
+    c.extend_from_slice(&utf16("Scene 3"));
     // A bitmap referenced via MFC class index >= 256 (0x8183) with Flash 8 flags (0x107) and pre-payload marker 0.
     c.extend_from_slice(&[0x83, 0x81, 0x06, 0x07]);
     c.extend_from_slice(&utf16("Media 2"));
@@ -1765,11 +1771,12 @@ fn multi_scene_and_large_library_media_class_references_import() {
         ("Contents", c),
         ("P 1 1", synthetic_page()),
         ("Page 2", synthetic_page()),
+        ("Page 3", synthetic_page()),
         ("Symbol 9", one_frame_stream(&rectangle_body())),
         ("Media 2", bitmap),
     ]);
     let (doc, _) = super::doc::import(&bytes).expect("multi-scene + media ref imports");
-    assert_eq!(doc.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Scene 1", "Scene 2"]);
+    assert_eq!(doc.scenes.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Scene 1", "Scene 2", "Scene 3"]);
     assert_eq!(doc.bitmaps.len(), 1);
     assert_eq!(doc.bitmaps[0].name, "hero.png");
 }
