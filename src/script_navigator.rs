@@ -96,6 +96,10 @@ pub struct View {
     row_ids: Vec<Id>,
     /// The editor's id as the Frame tab last drew it: where Enter and Alt+F9 move focus.
     pub editor: Option<Id>,
+    /// The pass Alt+F9 was pressed on a row in. It is settled after the Frame tab has drawn in
+    /// that pass (`finish_hop`), so a script added or removed earlier in the pass (an assistant's
+    /// edit, another keyframe picked) decides whether there is an editor to go to.
+    hop: Option<u64>,
 }
 
 /// Whether a keyframe holds script text a person wrote.
@@ -245,7 +249,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
     // row `consume_keys` has usually taken it already.)
     if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F9)) {
         if focused.is_some() {
-            to_editor(app, &ctx);
+            app.script_nav.hop = Some(pass);
         } else if let Some(at) = stop_of(&list, app.script_nav.cursor, here) {
             let key = list[at].key();
             app.script_nav.cursor = Some(key);
@@ -436,15 +440,19 @@ pub fn consume_keys(app: &mut App, ctx: &egui::Context) {
     let drawn = nav.drawn.is_some_and(|p| p.saturating_add(1) >= ctx.cumulative_pass_nr());
     let in_tree = drawn && ctx.memory(|m| m.focused()).is_some_and(|f| nav.row_ids.contains(&f));
     if in_tree && ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::F9)) {
-        to_editor(app, ctx);
+        app.script_nav.hop = Some(ctx.cumulative_pass_nr());
     }
 }
 
-/// Moves the keyboard from the tree to the script editor, if the Frame tab drew one last pass.
-/// A keyframe that holds actions has none: the keyboard stays on its row, and the status bar
-/// says why.
-fn to_editor(app: &mut App, ctx: &egui::Context) {
-    match app.script_nav.editor.filter(|id| ctx.read_response(*id).is_some()) {
+/// After the Frame tab has drawn: Alt+F9 pressed on a row this pass moves the keyboard to the
+/// script editor, if the tab drew one in this same pass. A keyframe that holds actions has none:
+/// the keyboard stays on its row, and the status bar says why. A press from a pass that drew no
+/// Frame tab is dropped, as its tree is gone too.
+pub fn finish_hop(app: &mut App, ctx: &egui::Context) {
+    if app.script_nav.hop.take() != Some(ctx.cumulative_pass_nr()) {
+        return;
+    }
+    match app.script_nav.editor.filter(|id| ctx.viewport(|v| v.this_pass.widgets.get(*id).is_some())) {
         Some(id) => ctx.memory_mut(|m| m.request_focus(id)),
         None => app.status_ok(tr!("The frame shown has no script editor; the keyboard stays in the script list")),
     }

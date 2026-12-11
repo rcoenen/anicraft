@@ -396,6 +396,25 @@ fn alt_f9_stays_in_the_tree_when_the_frame_has_no_script_editor() {
 }
 
 #[test]
+fn alt_f9_goes_to_an_editor_that_a_script_added_in_the_same_pass_brings() {
+    let mut ui = open_panel(movie());
+    // The second scene's first keyframe holds no script: no editor was drawn last pass.
+    ui.app.run("scene.select", json!({"scene": 1}));
+    ui.app.run("timeline.goto", json!({"frame": 0}));
+    ui.settle();
+    assert!(ui.editor().is_none(), "no editor is drawn");
+    let stop = ui.items()[0].clone();
+    ui.act(stop.0, Action::Focus);
+    assert_eq!(ui.focused_label().as_deref(), Some(stop.1.as_str()));
+    // A script lands on the keyframe shown (as an assistant's edit does, before the pass draws)
+    // and Alt+F9 comes in that same pass: the Frame tab draws the editor then, so it is there.
+    let layer = ui.app.s.layer.0;
+    script(&mut ui.app.s, None, layer, 0, "stop();");
+    ui.press(Key::F9, Modifiers::ALT);
+    assert_eq!(ui.focused_label().as_deref(), Some("Frame script"), "Alt+F9 goes to the editor drawn in the pass it was pressed in");
+}
+
+#[test]
 fn alt_f9_is_the_apps_again_once_the_tree_is_closed() {
     let mut ui = open_panel(movie());
     ui.act(ui.row("“menu”"), Action::Focus);

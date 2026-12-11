@@ -142,6 +142,8 @@ fn frame_with_navigator(app: &mut App, ui: &mut egui::Ui) {
             frame_tab(app, ui);
         });
     }
+    // Alt+F9 from the tree, now that this pass's editor is drawn or known to be missing.
+    crate::script_navigator::finish_hop(app, ui.ctx());
 }
 
 /// Where a frame edit goes: the params naming the timeline, layer and keyframe.
