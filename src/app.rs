@@ -4935,6 +4935,9 @@ impl eframe::App for App {
         let _in_frame = crate::gpu_stage::in_frame(ui.ctx());
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_file_dialog();
+        // The connected displays, for windows of their own to open on one (#747).
+        #[cfg(not(target_arch = "wasm32"))]
+        platform::note_displays(ui.ctx(), frame);
         self.frame(ui);
         // A few frames drawn: the window started (#207).
         crate::startup::frame();

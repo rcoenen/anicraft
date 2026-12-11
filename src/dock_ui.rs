@@ -349,6 +349,7 @@ impl App {
         self.dock = l;
         self.dock_view.epoch += 1;
         self.dock_view.placed.clear();
+        self.dock_view.stray.clear();
         self.dock_view.flyout = None;
         self.dock_changed();
     }
@@ -1763,26 +1764,20 @@ mod tests {
         assert!(main.contains(pos2(lost[0], lost[1])), "{lost:?} is over the editor");
     }
 
-    /// #747: a window open on a display that is then unplugged (the window system reports it on
-    /// no screen) comes back over the editor, and the layout keeps the place; one still on a
-    /// screen stays.
-    #[test]
-    fn an_open_floating_window_on_a_display_that_went_away_comes_back() {
-        if !crate::platform::window_positions() {
-            return; // Wayland: the desktop places windows, so there is no place to keep.
-        }
-        use std::{cell::RefCell, rc::Rc};
-        let main = Rect::from_min_size(pos2(40.0, 30.0), vec2(1600.0, 940.0));
-        let run = |on_a_screen: bool| {
-            let (mut app, ctx) = self::app();
+    /// Stands in for the window system in #747's tests: each window of its own is drawn in a
+    /// pass of its own, told where it is and whether a screen is under it, and what the windows
+    /// ask for is kept.
+    struct Desk {
+        infos: std::rc::Rc<std::cell::RefCell<egui::ViewportIdMap<egui::ViewportInfo>>>,
+        commands: std::rc::Rc<std::cell::RefCell<Vec<egui::ViewportCommand>>>,
+        main: Rect,
+    }
+
+    impl Desk {
+        fn new(ctx: &egui::Context) -> Self {
             ctx.set_embed_viewports(false);
-            app.dock.move_to(Panel::Output, Target::Float(Some([2500.0, 200.0])));
-            let child = egui::ViewportId::from_hash_of(("dock_float", app.dock.floating[0].id));
-            // Stands in for the window system: each window of its own is drawn in a pass of its
-            // own, told where it is and what screen is under it, and what it asks for is kept.
-            let infos: Rc<RefCell<egui::ViewportIdMap<egui::ViewportInfo>>> = Rc::default();
-            let commands: Rc<RefCell<Vec<egui::ViewportCommand>>> = Rc::default();
-            let (i, c) = (infos.clone(), commands.clone());
+            let desk = Desk { infos: Default::default(), commands: Default::default(), main: Rect::from_min_size(pos2(40.0, 30.0), vec2(1600.0, 940.0)) };
+            let (i, c) = (desk.infos.clone(), desk.commands.clone());
             egui::Context::set_immediate_viewport_renderer(move |ctx, vp| {
                 let raw = egui::RawInput { viewport_id: vp.ids.this, viewports: i.borrow().clone(), screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(520.0, 360.0))), ..Default::default() };
                 let mut cb = Some(vp.viewport_ui_cb);
@@ -1794,30 +1789,90 @@ mod tests {
                 out.textures_delta.clear();
                 c.borrow_mut().extend(out.viewport_output.values().flat_map(|v| v.commands.clone()));
             });
-            for _ in 0..8 {
-                let at = app.dock.floating[0].at.unwrap_or_default();
+            desk
+        }
+
+        /// One frame, with the first floating window where its layout says and a screen under
+        /// it or not.
+        fn frame(&self, app: &mut App, ctx: &egui::Context, on_a_screen: bool) {
+            let mut m = self.infos.borrow_mut();
+            m.clear();
+            m.insert(egui::ViewportId::ROOT, egui::ViewportInfo { outer_rect: Some(self.main), monitor_size: Some(vec2(1920.0, 1080.0)), ..Default::default() });
+            if let Some(f) = app.dock.floating.first() {
+                let child = egui::ViewportId::from_hash_of(("dock_float", f.id));
+                let at = f.at.unwrap_or_default();
                 let outer = Rect::from_min_size(pos2(at[0], at[1]), vec2(520.0, 360.0));
-                let mut m = infos.borrow_mut();
-                m.insert(egui::ViewportId::ROOT, egui::ViewportInfo { outer_rect: Some(main), monitor_size: Some(vec2(1920.0, 1080.0)), ..Default::default() });
                 let monitor_size = on_a_screen.then(|| vec2(1920.0, 1080.0));
                 m.insert(child, egui::ViewportInfo { outer_rect: Some(outer), inner_rect: Some(outer.shrink2(vec2(0.0, 14.0))), monitor_size, ..Default::default() });
-                drop(m);
-                let mut raw = input(Vec::new());
-                raw.viewports = infos.borrow().clone();
-                let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
-                out.textures_delta.clear();
-                commands.borrow_mut().extend(out.viewport_output.values().flat_map(|v| v.commands.clone()));
             }
-            let seen = commands.borrow().clone();
-            (app.dock.floating[0].at, seen)
+            drop(m);
+            let mut raw = input(Vec::new());
+            raw.viewports = self.infos.borrow().clone();
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            self.commands.borrow_mut().extend(out.viewport_output.values().flat_map(|v| v.commands.clone()));
+        }
+
+        /// Whether a window was told to move over the editor since the last look.
+        fn moved_over_the_editor(&self) -> bool {
+            let main = self.main;
+            std::mem::take(&mut *self.commands.borrow_mut()).iter().any(|c| matches!(c, egui::ViewportCommand::OuterPosition(p) if main.contains(*p)))
+        }
+    }
+
+    /// #747: a window open on a display that is then unplugged (the window system reports it on
+    /// no screen) comes back over the editor, and the layout keeps the place; one still on a
+    /// screen stays.
+    #[test]
+    fn an_open_floating_window_on_a_display_that_went_away_comes_back() {
+        if !crate::platform::window_positions() {
+            return; // Wayland: the desktop places windows, so there is no place to keep.
+        }
+        let run = |on_a_screen: bool| {
+            let (mut app, ctx) = self::app();
+            let desk = Desk::new(&ctx);
+            app.dock.move_to(Panel::Output, Target::Float(Some([2500.0, 200.0])));
+            for _ in 0..8 {
+                desk.frame(&mut app, &ctx, on_a_screen);
+            }
+            (app.dock.floating[0].at, desk.moved_over_the_editor(), desk.main)
         };
-        let (kept, seen) = run(true);
+        let (kept, moved, _) = run(true);
         assert_eq!(kept, Some([2500.0, 200.0]), "on a connected second screen: where it is");
-        assert!(!seen.iter().any(|c| matches!(c, egui::ViewportCommand::OuterPosition(_))), "{seen:?}");
-        let (moved, seen) = run(false);
-        let at = moved.expect("it has a place");
+        assert!(!moved, "left where it is");
+        let (now, moved, main) = run(false);
+        let at = now.expect("it has a place");
         assert!(main.contains(pos2(at[0], at[1])), "{at:?} is over the editor");
-        assert!(seen.iter().any(|c| matches!(c, egui::ViewportCommand::OuterPosition(p) if main.contains(*p))), "the window is told to move: {seen:?}");
+        assert!(moved, "the window is told to move");
+    }
+
+    /// #747 review: a floating window that has gone takes its tries at coming back with it, so a
+    /// later window given the same number is brought back too.
+    #[test]
+    fn a_new_floating_window_gets_its_own_tries_at_coming_back() {
+        if !crate::platform::window_positions() {
+            return; // Wayland: the desktop places windows, so there is no place to keep.
+        }
+        let (mut app, ctx) = self::app();
+        let desk = Desk::new(&ctx);
+        app.dock.move_to(Panel::Output, Target::Float(Some([2500.0, 200.0])));
+        let first = app.dock.floating[0].id;
+        // On no screen for good: brought back, until its tries are used up.
+        for _ in 0..30 {
+            desk.frame(&mut app, &ctx, false);
+        }
+        assert!(desk.moved_over_the_editor());
+        // Docked, then floated again where a display used to be.
+        app.dock.move_to(Panel::Output, Target::Split { side: Side::Bottom, before: None });
+        desk.frame(&mut app, &ctx, true);
+        assert!(app.dock.floating.is_empty());
+        app.dock.move_to(Panel::Output, Target::Float(Some([2500.0, 200.0])));
+        assert_eq!(app.dock.floating[0].id, first, "the number is given again");
+        let _ = desk.moved_over_the_editor();
+        for _ in 0..8 {
+            desk.frame(&mut app, &ctx, false);
+        }
+        assert!(desk.moved_over_the_editor(), "the new window is brought back too");
     }
 
     #[test]

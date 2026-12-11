@@ -23,6 +23,8 @@ pub fn floating(app: &mut App, ctx: &egui::Context) {
     let floats = app.dock.floating.clone();
     let layout = app.dock.clone();
     app.dock_view.desk.retain(|id, _| floats.iter().any(|f| f.id == *id));
+    // A window that has gone takes its watch with it: a later one given its number starts afresh.
+    app.dock_view.stray.retain(|id, _| floats.iter().any(|f| f.id == *id));
     let own = crate::dock_ui::own_windows(app, ctx);
     let mut acts = Vec::new();
     for f in &floats {
