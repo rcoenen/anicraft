@@ -282,3 +282,125 @@ fn skip_line_style(r: &mut BitReader<'_>) -> Result<(), String> {
     let _ = (cap, end_cap);
     Ok(())
 }
+
+/// The bitmap character ids a DefineShape4 body's fill styles refer to.
+pub(crate) fn shape_bitmap_ids(body: &[u8]) -> Result<Vec<u16>, String> {
+    let mut r = BitReader::new(body);
+    r.rect()?;
+    r.rect()?;
+    r.u8()?; // flags
+    let mut ids = Vec::new();
+    for _ in 0..read_count(&mut r)? {
+        let at = r.bit;
+        let ty = r.u8()?;
+        if (0x40..=0x43).contains(&ty) {
+            ids.push(r.u16()?);
+        }
+        r.bit = at;
+        skip_fill_style(&mut r)?;
+    }
+    Ok(ids)
+}
+
+/// The fields of a PlaceObject3 tag the tests look at.
+#[derive(Debug)]
+pub(crate) struct Placed {
+    pub moved: bool,
+    pub depth: u16,
+    pub character: Option<u16>,
+    /// The colour transform's alpha multiplier (8.8 fixed, 256 = 1), when it has one.
+    pub alpha_mul: Option<i32>,
+    pub clip: Option<u16>,
+    /// The filter count, when the tag carries a filter list.
+    pub filters: Option<u8>,
+    /// The blend mode, read only when no filters precede it.
+    pub blend: Option<u8>,
+}
+
+pub(crate) fn place_object3(body: &[u8]) -> Result<Placed, String> {
+    let mut r = BitReader::new(body);
+    let f1 = r.u8()?;
+    let f2 = r.u8()?;
+    let depth = r.u16()?;
+    let character = if f1 & 0x02 != 0 { Some(r.u16()?) } else { None };
+    if f1 & 0x04 != 0 {
+        r.matrix()?;
+    }
+    let alpha_mul = if f1 & 0x08 != 0 { r.cxform_alpha_mul()? } else { None };
+    if f1 & 0x10 != 0 {
+        r.u16()?; // ratio
+    }
+    if f1 & 0x20 != 0 {
+        while r.u8()? != 0 {}
+    }
+    let clip = if f1 & 0x40 != 0 { Some(r.u16()?) } else { None };
+    let filters = if f2 & 0x01 != 0 { Some(r.u8()?) } else { None };
+    let blend = if f2 & 0x02 != 0 && filters.is_none_or(|n| n == 0) { Some(r.u8()?) } else { None };
+    Ok(Placed { moved: f1 & 0x01 != 0, depth, character, alpha_mul, clip, filters, blend })
+}
+
+/// A DefineSprite: its id, frame count and control tags.
+pub(crate) type Sprite = (u16, u16, Vec<(u16, Vec<u8>)>);
+
+/// A DefineSprite body's id, frame count and control tags.
+pub(crate) fn sprite_tags(body: &[u8]) -> Result<Sprite, String> {
+    let mut r = BitReader::new(body);
+    let id = r.u16()?;
+    let frames = r.u16()?;
+    let mut tags = Vec::new();
+    while !r.at_end() {
+        let (code, len) = r.tag_header()?;
+        tags.push((code, r.bytes(len)?));
+    }
+    Ok((id, frames, tags))
+}
+
+/// A DefineButton2 body's records as `(depth, alpha multiplier)`, for records without filters
+/// or blend modes.
+pub(crate) fn button_records(body: &[u8]) -> Result<Vec<(u16, Option<i32>)>, String> {
+    let mut r = BitReader::new(body);
+    r.u16()?; // id
+    r.u8()?; // flags
+    r.u16()?; // ActionOffset
+    let mut out = Vec::new();
+    loop {
+        let flags = r.u8()?;
+        if flags == 0 {
+            break;
+        }
+        if flags & 0x30 != 0 {
+            return Err("button record with filters or blend".into());
+        }
+        r.u16()?; // character
+        let depth = r.u16()?;
+        r.matrix()?;
+        out.push((depth, r.cxform_alpha_mul()?));
+    }
+    Ok(out)
+}
+
+impl BitReader<'_> {
+    /// A CXFORMWITHALPHA, returning its alpha multiplier when it has multiply terms.
+    fn cxform_alpha_mul(&mut self) -> Result<Option<i32>, String> {
+        self.align();
+        let has_add = self.bits(1)? == 1;
+        let has_mul = self.bits(1)? == 1;
+        let n = self.bits(4)?;
+        let mut alpha = None;
+        if has_mul {
+            for i in 0..4 {
+                let v = self.sbits(n)?;
+                if i == 3 {
+                    alpha = Some(v);
+                }
+            }
+        }
+        if has_add {
+            for _ in 0..4 {
+                self.sbits(n)?;
+            }
+        }
+        self.align();
+        Ok(alpha)
+    }
+}

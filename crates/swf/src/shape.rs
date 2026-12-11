@@ -424,8 +424,19 @@ fn style_change(w: &mut Writer, move_delta: Option<(i32, i32)>, fill0: Option<u3
     }
 }
 
+/// SWF v19 STRAIGHTEDGERECORD / CURVEDEDGERECORD: `NumBits` is UB[4], two less than the
+/// bits per value, so one record's deltas hold at most 17 signed bits. A longer edge is
+/// written as several shorter ones along the same line or curve.
+const MAX_EDGE_BITS: u32 = 17;
+
 fn straight_edge(w: &mut Writer, dx: i32, dy: i32) {
     if dx == 0 && dy == 0 {
+        return;
+    }
+    if signed_bits_of(&[dx, dy]) > MAX_EDGE_BITS {
+        let (hx, hy) = (dx / 2, dy / 2);
+        straight_edge(w, hx, hy);
+        straight_edge(w, dx - hx, dy - hy);
         return;
     }
     w.bit(true); // TypeFlag
@@ -452,6 +463,19 @@ fn straight_edge(w: &mut Writer, dx: i32, dy: i32) {
 }
 
 fn curved_edge(w: &mut Writer, cx: i32, cy: i32, ax: i32, ay: i32) {
+    if signed_bits_of(&[cx, cy, ax, ay]) > MAX_EDGE_BITS {
+        // Split at t = 1/2 (de Casteljau), on whole twips, from the pen at the origin.
+        let (c, p) = ((i64::from(cx), i64::from(cy)), (i64::from(cx) + i64::from(ax), i64::from(cy) + i64::from(ay)));
+        let half = |a: (i64, i64), b: (i64, i64)| ((a.0 + b.0).div_euclid(2), (a.1 + b.1).div_euclid(2));
+        let c1 = half((0, 0), c);
+        let c2 = half(c, p);
+        let m = half(c1, c2);
+        let d = |a: (i64, i64), b: (i64, i64)| (i32::try_from(b.0 - a.0).unwrap_or(0), i32::try_from(b.1 - a.1).unwrap_or(0));
+        let (q1, a1, q2, a2) = (d((0, 0), c1), d(c1, m), d(m, c2), d(c2, p));
+        curved_edge(w, q1.0, q1.1, a1.0, a1.1);
+        curved_edge(w, q2.0, q2.1, a2.0, a2.1);
+        return;
+    }
     w.bit(true); // TypeFlag
     w.bit(false); // StraightFlag = 0
     let nb = signed_bits_of(&[cx, cy, ax, ay]).max(2);

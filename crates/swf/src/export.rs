@@ -9,13 +9,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anicraft_doc::{
-    BitmapId, BlendMode, ColorTransform, Document, Element, ElementId, ElementKind, Filter, LayerId, LayerKind, Paint,
+    BitmapId, BlendMode, ColorTransform, Document, Element, ElementId, ElementKind, Filter, LayerKind, Paint,
     Rgba, Shape, Sound, SoundId, SoundSync, Stroke, Symbol, SymbolId, SymbolKind, TextBlock, Timeline, TweenKind,
     evaluate_layer_elements, expand_groups, publish::SwfScriptTarget,
 };
 use anicraft_geom::{Affine, FillRule, Path, PathCmd, Rect, Vec2};
 
-use crate::effects::{blend_code, filter_list_body};
+use crate::effects::{blend_code, filter_list_body, MAX_FILTERS};
 use crate::media::{self, PreparedSound};
 use crate::shape::{self, Layer as ShapeLayer, ShapeInput};
 use crate::text::define_edit_text;
@@ -200,7 +200,10 @@ struct Dict {
     buttons: HashMap<SymbolId, u16>,
     /// Per-instance `DefineButton2` IDs for buttons carrying AVM1 `on(...)` scripts.
     button_instances: HashMap<ElementId, u16>,
-    bitmaps: HashMap<BitmapId, u16>,
+    /// Bitmap characters, or `None` for a bitmap that could not be decoded (reported once).
+    bitmaps: HashMap<BitmapId, Option<u16>>,
+    /// Text characters by content, so an unchanged text block keeps one character.
+    texts: HashMap<String, u16>,
     sounds: HashMap<SoundId, u16>,
     /// Prepared (resampled) sounds, cached by sound id.
     prepared_sounds: HashMap<SoundId, Arc<PreparedSound>>,
@@ -217,6 +220,7 @@ impl Dict {
             buttons: HashMap::new(),
             button_instances: HashMap::new(),
             bitmaps: HashMap::new(),
+            texts: HashMap::new(),
             sounds: HashMap::new(),
             prepared_sounds: HashMap::new(),
         }
@@ -249,9 +253,37 @@ fn emit_movie(
     if is_avm1 {
         emit_avm1_exports(doc, as2_files, dict, defs, report);
     } else {
+        // A symbol exported for ActionScript may only ever be made from code, so it needs its
+        // definition even when no timeline places it.
+        emit_linked_symbols(doc, false, as2_files, dict, defs, report);
         emit_avm2(doc, dict, defs, report);
     }
     Ok(())
+}
+
+/// Defines every library symbol with a linkage class (placed or not), returning each
+/// character id with its class name, in library order.
+fn emit_linked_symbols(
+    doc: &Document,
+    is_avm1: bool,
+    as2_files: &[(String, String)],
+    dict: &mut Dict,
+    defs: &mut Writer,
+    report: &mut ExportReport,
+) -> Vec<(u16, String)> {
+    let mut out = Vec::new();
+    for sym in &doc.library {
+        let Some(linkage) = &sym.linkage else { continue };
+        if linkage.class.is_empty() {
+            continue;
+        }
+        let char_id = match sym.kind {
+            SymbolKind::Button => emit_button(doc, sym, &[], is_avm1, as2_files, dict, defs, report),
+            _ => emit_sprite(doc, sym, is_avm1, as2_files, dict, defs, report),
+        };
+        out.push((char_id, linkage.class.clone()));
+    }
+    out
 }
 
 /// Compile sibling AS2 class `.as` files into `DoInitAction` (tag 59) tags so `_global.<Class>`
@@ -308,18 +340,7 @@ fn expand_includes(src: &str, as2_files: &[(String, String)], depth: usize) -> S
 
 /// Emit `ExportAssets` (tag 56) for linked library symbols so AVM1 `attachMovie` can instantiate them.
 fn emit_avm1_exports(doc: &Document, as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) {
-    let mut exports: Vec<(u16, String)> = Vec::new();
-    for sym in &doc.library {
-        let Some(linkage) = &sym.linkage else { continue };
-        if linkage.class.is_empty() {
-            continue;
-        }
-        let char_id = match sym.kind {
-            SymbolKind::Button => emit_button(doc, sym, &[], true, as2_files, dict, defs, report),
-            _ => emit_sprite(doc, sym, true, as2_files, dict, defs, report),
-        };
-        exports.push((char_id, linkage.class.clone()));
-    }
+    let mut exports = emit_linked_symbols(doc, true, as2_files, dict, defs, report);
     for s in &doc.sounds {
         let Some(linkage) = &s.linkage else { continue };
         if linkage.is_empty() {
@@ -371,6 +392,11 @@ fn emit_avm2(doc: &Document, dict: &Dict, defs: &mut Writer, report: &mut Export
             .map_or_else(|| format!("Symbol_{char_id}"), |l| l.class.clone());
         if let Some(sym_tl) = collect_timeline_scripts(&sym.timeline, &class_name, char_id, 0, report) {
             movie.timelines.push(sym_tl);
+        } else if sym.linkage.as_ref().is_some_and(|l| !l.class.is_empty()) {
+            report.notes.push(format!(
+                "symbol '{}' is defined, but native export binds no class to it (it has no frame scripts); its class '{class_name}' needs the external AS3 compiler",
+                sym.name
+            ));
         }
     }
     if movie.timelines.is_empty() {
@@ -525,7 +551,8 @@ fn collect_ids(elements: &[Arc<Element>], out: &mut Vec<ElementId>, depth: usize
 fn assign_depths(tl: &Timeline) -> DepthMap {
     let mut map = DepthMap { depth: HashMap::new(), clip: HashMap::new() };
     let mut next: u16 = 1;
-    let mut mask_top: HashMap<LayerId, u16> = HashMap::new();
+    // Each layer's highest depth, once every layer has one.
+    let mut layer_top: HashMap<usize, u16> = HashMap::new();
     for i in depth_order(tl) {
         let layer = &tl.layers[i];
         let mut ids = Vec::new();
@@ -543,25 +570,27 @@ fn assign_depths(tl: &Timeline) -> DepthMap {
                 std::collections::hash_map::Entry::Occupied(e) => max_here = max_here.max(*e.get()),
             }
         }
-        // If this layer is masked (its parent is a mask), note its top depth for that mask.
-        if let Some(parent) = layer.parent
-            && let Some(mask) = tl.layer(parent)
-            && mask.kind == LayerKind::Mask
-        {
-            let top = mask_top.entry(parent).or_insert(0);
-            *top = (*top).max(max_here);
+        layer_top.insert(i, max_here);
+    }
+    // A mask's elements clip up to the top depth of the layers it masks (SWF v19 "Clipping
+    // layers": ClipDepth is the top-most depth the clipping layer masks). `depth_order` puts a
+    // mask below its masked layers, so their depths are only known after the pass above. A
+    // mask with nothing under it clips to itself: it masks nothing and is not drawn.
+    for (i, layer) in tl.layers.iter().enumerate() {
+        if layer.kind != LayerKind::Mask {
+            continue;
         }
-        // If this is a mask layer, its elements clip to the masked content's top depth.
-        if layer.kind == LayerKind::Mask {
-            let clip = mask_top.get(&layer.id).copied();
-            if let Some(clip) = clip {
-                for k in &layer.keyframes {
-                    let mut ids = Vec::new();
-                    collect_ids(&k.elements, &mut ids, 0);
-                    for id in ids {
-                        map.clip.insert(id, clip);
-                    }
-                }
+        let own = layer_top.get(&i).copied().unwrap_or(0);
+        let masked = tl.group_range(i).skip(1).filter_map(|k| layer_top.get(&k).copied()).max().unwrap_or(0);
+        let clip = masked.max(own);
+        if clip == 0 {
+            continue;
+        }
+        for k in &layer.keyframes {
+            let mut ids = Vec::new();
+            collect_ids(&k.elements, &mut ids, 0);
+            for id in ids {
+                map.clip.insert(id, clip);
             }
         }
     }
@@ -586,16 +615,20 @@ struct Placement {
 
 fn place_object3(p: &Placement, prev: Option<&Placement>) -> Vec<u8> {
     let mut w = Writer::new();
-    let is_move = prev.is_some_and(|q| q.character == p.character);
-    let has_clip_actions = !is_move && !p.clip_actions.is_empty();
+    // SWF v19 PlaceObject2: Move=1/HasCharacter=0 modifies the character at the depth;
+    // Move=1/HasCharacter=1 removes it and places a new one there; Move=0 is only for an empty
+    // depth.
+    let is_move = prev.is_some();
+    let has_character = prev.is_none_or(|q| q.character != p.character);
+    let has_clip_actions = has_character && !p.clip_actions.is_empty();
     let has_clip = p.clip.is_some();
     let has_name = !p.name.is_empty();
     let has_ratio = p.ratio.is_some();
     // On a move, emit CXFORM even when returning to identity so the player resets the previous tint/alpha.
     let has_color = !p.color.is_identity() || prev.is_some_and(|q| q.color != p.color);
     let has_matrix = true;
-    let has_character = !is_move;
-    let has_filters = !p.filters.is_empty();
+    // On a move, an empty list clears the filters the object had; omitting it keeps them.
+    let has_filters = !p.filters.is_empty() || prev.is_some_and(|q| !q.filters.is_empty());
     let blend = p.blend.filter(|&b| b != 0);
     let reset_blend = blend.is_none() && prev.is_some_and(|q| q.blend.is_some());
     let has_blend = blend.is_some() || reset_blend;
@@ -683,6 +716,7 @@ fn emit_timeline(
     let n = tl.frame_count();
     let depths = assign_depths(tl);
     let morphs = detect_morph_spans(tl, dict, defs, report)?;
+    let sounds = frame_sounds(doc, tl, report);
 
     // Frame labels, by frame.
     let mut labels: HashMap<u32, Vec<String>> = HashMap::new();
@@ -706,7 +740,7 @@ fn emit_timeline(
             }
         }
         // Emit sounds that start on this frame (event/start/stop), then stream heads.
-        emit_frame_sounds(doc, tl, frame, dict, defs, body, report)?;
+        emit_frame_sounds(doc, &sounds, frame, dict, defs, body, report)?;
         if let Some(names) = labels.get(&frame) {
             for name in names {
                 let mut w = Writer::new();
@@ -731,7 +765,7 @@ fn emit_timeline(
                     depth,
                     character: m.char_id,
                     matrix: m.transform,
-                    color: m.color,
+                    color: with_opacity(m.color, opacity),
                     blend: None,
                     filters: Vec::new(),
                     clip,
@@ -741,21 +775,18 @@ fn emit_timeline(
                 });
                 continue;
             }
-            if let Some((_, elements)) = evaluate_layer_elements(layer, frame) {
+            if let Some((kf_start, elements)) = evaluate_layer_elements(layer, frame) {
                 let elements = expand_groups(&elements).into_owned();
                 for el in elements {
                     let depth = depths.depth.get(&el.id).copied().unwrap_or(0);
                     if depth == 0 {
                         continue;
                     }
-                    let Some(character) = emit_element_def(doc, &el, is_avm1, as2_files, dict, defs, report) else { continue };
-                    let mut color = el.color.transform();
-                    if opacity < 1.0 - 1e-4 {
-                        color.mul[3] *= opacity;
-                        color.add[3] *= opacity;
-                    }
-                    let (blend, filters, name, clip_actions) = match &el.kind {
-                        ElementKind::Symbol { symbol, blend, filters, .. } => {
+                    let Some(character) = emit_element_def(doc, &el, (frame, kf_start), Scripts { is_avm1, as2_files }, dict, defs, report) else { continue };
+                    let color = with_opacity(el.color.transform(), opacity);
+                    let (blend, filters) = element_effects(&el, report);
+                    let (name, clip_actions) = match &el.kind {
+                        ElementKind::Symbol { symbol, .. } => {
                             let is_button = doc.symbol(*symbol).is_some_and(|s| s.kind == SymbolKind::Button);
                             let clip_actions = if is_avm1 && !is_button {
                                 match doc.instance_script(el.id) {
@@ -775,10 +806,10 @@ fn emit_timeline(
                             } else {
                                 Vec::new()
                             };
-                            (*blend, filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect(), el.name.clone(), clip_actions)
+                            (el.name.clone(), clip_actions)
                         }
-                        ElementKind::Text(t) => (BlendMode::Normal, t.filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect(), el.name.clone(), Vec::new()),
-                        _ => (BlendMode::Normal, Vec::new(), String::new(), Vec::new()),
+                        ElementKind::Text(_) => (el.name.clone(), Vec::new()),
+                        _ => (String::new(), Vec::new()),
                     };
                     let clip = depths.clip.get(&el.id).copied();
                     let p = Placement {
@@ -786,7 +817,7 @@ fn emit_timeline(
                         character,
                         matrix: twips_matrix(&el.transform),
                         color,
-                        blend: blend_code(blend),
+                        blend,
                         filters,
                         clip,
                         name,
@@ -798,21 +829,22 @@ fn emit_timeline(
             }
         }
 
-        // Diff and emit.
-        let mut ids: HashSet<ElementId> = cur.keys().copied().collect();
-        ids.extend(prev.keys().copied());
-        for id in &ids {
-            match (cur.get(id), prev.get(id)) {
-                (Some(p), None) => body.bytes(&place_object3(p, None)),
-                (Some(p), Some(q)) if p != q => {
-                    body.bytes(&place_object3(p, Some(q)));
-                }
-                (None, Some(_)) => {
-                    let mut w = Writer::new();
-                    w.u16(depths.depth.get(id).copied().unwrap_or(0));
-                    body.bytes(&tag(TAG_REMOVE_OBJECT2, &w.into_bytes()));
-                }
-                _ => {}
+        // Diff and emit: removals first, then placements, each in depth order, so the same
+        // document always writes the same bytes.
+        let mut gone: Vec<u16> = prev.iter().filter(|(id, _)| !cur.contains_key(id)).map(|(_, q)| q.depth).collect();
+        gone.sort_unstable();
+        for d in gone {
+            let mut w = Writer::new();
+            w.u16(d);
+            body.bytes(&tag(TAG_REMOVE_OBJECT2, &w.into_bytes()));
+        }
+        let mut placed: Vec<(&ElementId, &Placement)> = cur.iter().collect();
+        placed.sort_by_key(|(id, p)| (p.depth, **id));
+        for (id, p) in placed {
+            match prev.get(id) {
+                None => body.bytes(&place_object3(p, None)),
+                Some(q) if p != q => body.bytes(&place_object3(p, Some(q))),
+                Some(_) => {}
             }
         }
         prev = cur;
@@ -858,11 +890,45 @@ fn layer_skipped(tl: &Timeline, idx: usize) -> bool {
 
 // ----- character definitions ------------------------------------------------------------------
 
+/// `color` with a layer's opacity folded into its alpha.
+fn with_opacity(mut color: ColorTransform, opacity: f32) -> ColorTransform {
+    if opacity < 1.0 - 1e-4 {
+        color.mul[3] *= opacity;
+        color.add[3] *= opacity;
+    }
+    color
+}
+
+/// An element's SWF blend-mode byte and the filters it draws with, capped at what one
+/// `FILTERLIST` holds (the rest are reported, not written).
+fn element_effects(el: &Element, report: &mut ExportReport) -> (Option<u8>, Vec<Filter>) {
+    let (blend, filters) = match &el.kind {
+        ElementKind::Symbol { blend, filters, .. } => (*blend, filters.as_slice()),
+        ElementKind::Text(t) => (BlendMode::Normal, t.filters.as_slice()),
+        _ => (BlendMode::Normal, [].as_slice()),
+    };
+    let mut drawn: Vec<Filter> = filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect();
+    if drawn.len() > MAX_FILTERS {
+        report.notes.push(format!("an object has {} filters; SWF holds {MAX_FILTERS} per object, so the rest are left out", drawn.len()));
+        drawn.truncate(MAX_FILTERS);
+    }
+    (blend_code(blend), drawn)
+}
+
+/// The script settings character definitions need: the AVM1 target and its `.as` files.
+#[derive(Clone, Copy)]
+struct Scripts<'a> {
+    is_avm1: bool,
+    as2_files: &'a [(String, String)],
+}
+
 /// Emits the definition of `el` to `defs` and returns its character id, or `None` when it draws
-/// nothing (a camera).
-fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, as2_files: &[(String, String)], dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
+/// nothing (a camera). `at` is the frame being drawn and the start of the keyframe holding `el`:
+/// a graphic symbol shows the frame its loop mode picks from them.
+fn emit_element_def(doc: &Document, el: &Element, at: (u32, u32), scripts: Scripts<'_>, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
+    let Scripts { is_avm1, as2_files } = scripts;
     match &el.kind {
-        ElementKind::Shape(s) => Some(emit_shape(doc, s, dict, defs)),
+        ElementKind::Shape(s) => Some(emit_shape(doc, s, dict, defs, report)),
         ElementKind::Symbol { symbol, loop_mode, first_frame, .. } => {
             let sym = doc.symbol(*symbol)?;
             Some(match sym.kind {
@@ -895,8 +961,16 @@ fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, as2_files: &[(S
                         id
                     }
                 }
-                SymbolKind::Graphic if *loop_mode == anicraft_doc::LoopMode::SingleFrame => {
-                    emit_graphic_single_frame(doc, sym, *first_frame, is_avm1, as2_files, dict, defs, report)
+                SymbolKind::Graphic if graphic_plays_as_sprite(sym, *loop_mode, *first_frame) => emit_sprite(doc, sym, is_avm1, as2_files, dict, defs, report),
+                SymbolKind::Graphic => {
+                    // A graphic keeps step with the timeline it sits on; a sprite plays on its own
+                    // from frame 1, so each frame shows the graphic's frame as a snapshot.
+                    let (frame, kf_start) = at;
+                    let local = loop_mode.local_frame(frame.saturating_sub(kf_start), *first_frame, sym.timeline.frame_count());
+                    if *loop_mode != anicraft_doc::LoopMode::SingleFrame && holds_movie_clip(doc, sym) {
+                        report.notes.push(format!("graphic '{}' is exported frame by frame (it starts past its first frame or plays once); movie clips inside it restart on each frame", sym.name));
+                    }
+                    emit_graphic_single_frame(doc, sym, local, is_avm1, as2_files, dict, defs, report)
                 }
                 _ => emit_sprite(doc, sym, is_avm1, as2_files, dict, defs, report),
             })
@@ -907,24 +981,51 @@ fn emit_element_def(doc: &Document, el: &Element, is_avm1: bool, as2_files: &[(S
     }
 }
 
+/// Whether a graphic symbol's own sprite, which loops from its first frame from the moment it
+/// is placed, shows what the graphic does: one frame, or a loop from frame 1.
+fn graphic_plays_as_sprite(sym: &Symbol, loop_mode: anicraft_doc::LoopMode, first_frame: u32) -> bool {
+    sym.timeline.frame_count() <= 1 || (loop_mode == anicraft_doc::LoopMode::Loop && first_frame == 0)
+}
+
+/// Whether a symbol's timeline places a movie clip (which would restart in a snapshot).
+fn holds_movie_clip(doc: &Document, sym: &Symbol) -> bool {
+    sym.timeline.layers.iter().flat_map(|l| l.keyframes.iter()).flat_map(|k| k.elements.iter()).any(|e| match &e.kind {
+        ElementKind::Symbol { symbol, .. } => doc.symbol(*symbol).is_some_and(|s| s.kind == SymbolKind::MovieClip),
+        _ => false,
+    })
+}
+
 /// A stable key for a shape's content, for deduplication.
 fn shape_key(path: &Path, fill: Option<&Paint>, stroke: Option<&Stroke>, fill_rule: FillRule) -> String {
     format!("{}|{:?}|{:?}|{:?}", path.to_svg(), fill, stroke, fill_rule)
 }
 
-fn emit_shape(doc: &Document, s: &Shape, dict: &mut Dict, defs: &mut Writer) -> u16 {
+fn emit_shape(doc: &Document, s: &Shape, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> u16 {
     let key = shape_key(&s.path, s.fill.as_ref(), s.stroke.as_ref(), s.fill_rule);
     if let Some(&id) = dict.shapes.get(&key) {
         return id;
     }
+
+    // Bitmap fills are defined before the shape that uses them; a fill whose bitmap can't be
+    // written is left unfilled (and reported) rather than pointing at a character that isn't there.
+    let mut layers = shape_layers(s);
+    let mut bitmap_ids: HashMap<BitmapId, u16> = HashMap::new();
+    for l in &mut layers {
+        if let Some(Paint::Bitmap { bitmap, .. }) = &l.fill {
+            match emit_bitmap(doc, *bitmap, dict, defs, report) {
+                Some(c) => {
+                    bitmap_ids.insert(*bitmap, c);
+                }
+                None => l.fill = None,
+            }
+        }
+    }
     let id = dict.alloc();
     dict.shapes.insert(key, id);
-
-    let layers = shape_layers(s);
     let owned: Vec<ShapeLayer<'_>> = layers.iter().map(|l| ShapeLayer { fill: l.fill.as_ref(), stroke: l.stroke.as_ref(), path: &l.path }).collect();
     let input = ShapeInput { fill_rule: s.fill_rule, layers: owned };
 
-    let mut bitmap_char = |b: BitmapId| emit_bitmap(doc, b, dict, defs);
+    let mut bitmap_char = |b: BitmapId| bitmap_ids.get(&b).copied().unwrap_or(0);
     let body = shape::encode_shape4(&input, &mut bitmap_char);
 
     let mut w = Writer::new();
@@ -994,22 +1095,40 @@ fn expand_stroke(path: &Path, stroke: &Stroke) -> Option<Path> {
     stroke_outline(path, &shape)
 }
 
-fn emit_bitmap(doc: &Document, id: BitmapId, dict: &mut Dict, defs: &mut Writer) -> u16 {
+/// The bitmap's character, defined on first use; `None` (reported) when the document has no
+/// such bitmap or it cannot be decoded, so nothing refers to an undefined character.
+fn emit_bitmap(doc: &Document, id: BitmapId, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> Option<u16> {
     if let Some(&c) = dict.bitmaps.get(&id) {
         return c;
     }
-    let c = dict.alloc();
+    let body = match doc.bitmap(id) {
+        Some(bitmap) => media::define_bits_lossless2(dict.next, bitmap),
+        None => Err("a bitmap fill refers to a bitmap the document doesn't have".to_string()),
+    };
+    let c = match body {
+        Ok(body) => {
+            let c = dict.alloc();
+            defs.bytes(&tag(TAG_DEFINE_BITS_LOSSLESS2, &body));
+            Some(c)
+        }
+        Err(e) => {
+            report.notes.push(format!("{e}; its fill is left out"));
+            None
+        }
+    };
     dict.bitmaps.insert(id, c);
-    if let Some(bitmap) = doc.bitmap(id)
-        && let Ok(body) = media::define_bits_lossless2(c, bitmap)
-    {
-        defs.bytes(&tag(TAG_DEFINE_BITS_LOSSLESS2, &body));
-    }
     c
 }
 
 fn emit_text(t: &TextBlock, dict: &mut Dict, defs: &mut Writer, report: &mut ExportReport) -> u16 {
+    // One character per distinct text block: a field that stays the same keeps its character
+    // (and an input field its typed text) from frame to frame.
+    let key = format!("{t:?}");
+    if let Some(&id) = dict.texts.get(&key) {
+        return id;
+    }
     let id = dict.alloc();
+    dict.texts.insert(key, id);
     if t.kind() == anicraft_doc::TextKind::Static {
         // Static text is drawn as vector outlines: a filled shape.
         if !t.fills.is_empty() {
@@ -1088,25 +1207,22 @@ fn emit_graphic_single_frame(
             continue;
         }
         let opacity = sym.timeline.layer_opacity(idx);
-        if let Some((_, elements)) = evaluate_layer_elements(layer, target) {
+        if let Some((kf_start, elements)) = evaluate_layer_elements(layer, target) {
             for el in expand_groups(&elements).into_owned() {
                 let depth = depths.depth.get(&el.id).copied().unwrap_or(0);
                 if depth == 0 {
                     continue;
                 }
-                let Some(character) = emit_element_def(doc, &el, is_avm1, as2_files, dict, defs, report) else { continue };
-                let mut color = el.color.transform();
-                if opacity < 1.0 - 1e-4 {
-                    color.mul[3] *= opacity;
-                    color.add[3] *= opacity;
-                }
+                let Some(character) = emit_element_def(doc, &el, (target, kf_start), Scripts { is_avm1, as2_files }, dict, defs, report) else { continue };
+                let color = with_opacity(el.color.transform(), opacity);
+                let (blend, filters) = element_effects(&el, report);
                 let p = Placement {
                     depth,
                     character,
                     matrix: twips_matrix(&el.transform),
                     color,
-                    blend: None,
-                    filters: Vec::new(),
+                    blend,
+                    filters,
                     clip: depths.clip.get(&el.id).copied(),
                     name: el.name.clone(),
                     ratio: None,
@@ -1168,25 +1284,47 @@ fn emit_button(
     rec.u8(0); // end of button records
     let rec_bytes = rec.into_bytes();
 
+    // SWF v19 BUTTONCONDACTION: CondActionSize (UI16) is the offset to the next record, or 0
+    // for the last, so only the last handler may be longer than a UI16 reaches. A handler that
+    // can't be placed is left out and reported, never written with a wrong size.
+    let fits = |h: &anicraft_avm1::ButtonHandler| 4 + h.actions.len() <= usize::from(u16::MAX);
+    let mut kept: Vec<&anicraft_avm1::ButtonHandler> = handlers.iter().filter(|h| fits(h)).collect();
+    let mut oversized = handlers.iter().filter(|h| !fits(h));
+    if let Some(last) = oversized.next() {
+        kept.push(last);
+    }
+    // The instance's script was counted as compiled; with part of it left out, it is not.
+    let dropped = oversized.count();
+    if dropped > 0 {
+        report.scripts_compiled = report.scripts_compiled.saturating_sub(1);
+        report.scripts_unsupported += 1;
+        report.notes.push(format!("{dropped} button event handler(s) too long for SWF's 64 KB record size left out (only the last handler may be longer)"));
+    }
+
     // A button's timeline frames 0..4 are Up, Over, Down, Hit.
     let mut w = Writer::new();
     w.u16(id);
     w.bits(0, 7); // reserved flags
     w.bit(false); // TrackAsMenu
-    if handlers.is_empty() {
+    if kept.is_empty() {
         w.u16(0); // ActionOffset (no button actions)
         w.bytes(&rec_bytes);
     } else if let Ok(action_offset) = u16::try_from(2 + rec_bytes.len()) {
         w.u16(action_offset);
         w.bytes(&rec_bytes);
-        for (i, h) in handlers.iter().enumerate() {
-            let is_last = i + 1 == handlers.len();
-            let cond_size = if is_last { 0u16 } else { (4 + h.actions.len()).min(u16::MAX as usize) as u16 };
+        for (i, h) in kept.iter().enumerate() {
+            let is_last = i + 1 == kept.len();
+            // `fits` holds for every handler but the last.
+            let cond_size = if is_last { 0 } else { u16::try_from(4 + h.actions.len()).unwrap_or(0) };
             w.u16(cond_size);
             w.u16(h.cond_flags);
             w.bytes(&h.actions);
         }
     } else {
+        if dropped == 0 {
+            report.scripts_compiled = report.scripts_compiled.saturating_sub(1);
+            report.scripts_unsupported += 1;
+        }
         report.notes.push("button records exceed SWF DefineButton2 ActionOffset limit; button actions omitted".into());
         w.u16(0);
         w.bytes(&rec_bytes);
@@ -1206,7 +1344,7 @@ fn emit_button_sounds(
     defs: &mut Writer,
     report: &mut ExportReport,
 ) {
-    let mut slots: [Option<&anicraft_doc::FrameSound>; 4] = [None; 4];
+    let mut slots: [Option<(&anicraft_doc::FrameSound, &anicraft_doc::Keyframe)>; 4] = [None; 4];
     for (idx, layer) in tl.layers.iter().enumerate() {
         if layer_skipped(tl, idx) {
             continue;
@@ -1217,7 +1355,7 @@ fn emit_button_sounds(
                 && slots[k.start as usize].is_none()
                 && doc.sound(fs.sound).is_some()
             {
-                slots[k.start as usize] = Some(fs);
+                slots[k.start as usize] = Some((fs, k));
             }
         }
     }
@@ -1227,10 +1365,11 @@ fn emit_button_sounds(
     let mut bs = Writer::new();
     bs.u16(button_id);
     for slot in slots {
-        if let Some(fs) = slot
+        if let Some((fs, k)) = slot
             && let Ok(c) = sound_char(doc, fs.sound, dict, defs, report)
         {
-            bs.bytes(&media::start_sound(c, fs.sync, fs.repeat, fs.looping));
+            let envelope = sound_envelope(doc, fs, k, tl.frame_count());
+            bs.bytes(&media::start_sound(c, fs.sync, fs.repeat, fs.looping, &envelope));
         } else {
             bs.u16(0);
         }
@@ -1257,25 +1396,18 @@ fn emit_button_state(
         if layer_skipped(tl, idx) {
             continue;
         }
-        if let Some((_, elements)) = evaluate_layer_elements(layer, frame) {
+        let opacity = tl.layer_opacity(idx);
+        if let Some((kf_start, elements)) = evaluate_layer_elements(layer, frame) {
             for el in expand_groups(&elements).into_owned() {
                 let Some(depth) = depths.depth.get(&el.id).copied() else { continue };
-                if let Some(char_id) = emit_element_def(doc, &el, is_avm1, as2_files, dict, defs, report) {
-                    let (blend, filters) = match &el.kind {
-                        ElementKind::Symbol { blend, filters, .. } => {
-                            (*blend, filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect())
-                        }
-                        ElementKind::Text(t) => {
-                            (BlendMode::Normal, t.filters.iter().filter(|f| f.enabled).map(|f| f.filter.clone()).collect())
-                        }
-                        _ => (BlendMode::Normal, Vec::new()),
-                    };
+                if let Some(char_id) = emit_element_def(doc, &el, (frame, kf_start), Scripts { is_avm1, as2_files }, dict, defs, report) {
+                    let (blend, filters) = element_effects(&el, report);
                     placements.push(Placement {
                         depth,
                         character: char_id,
                         matrix: twips_matrix(&el.transform),
-                        color: el.color.transform(),
-                        blend: blend_code(blend),
+                        color: with_opacity(el.color.transform(), opacity),
+                        blend,
                         filters,
                         clip: None,
                         name: String::new(),
@@ -1327,9 +1459,12 @@ fn detect_morph_spans(tl: &Timeline, dict: &mut Dict, defs: &mut Writer, report:
             if next.start != kf.end() {
                 continue;
             }
-            let Some((start_shape, end_shape)) = morphable(kf, next) else {
-                report.notes.push("a shape tween whose contours don't align is exported as per-frame keyframes".into());
-                continue;
+            let (start_shape, end_shape) = match morphable(kf, next) {
+                Ok(pair) => pair,
+                Err(why) => {
+                    report.notes.push(format!("a shape tween {why} is exported as per-frame keyframes"));
+                    continue;
+                }
             };
             let el = &kf.elements[0];
             let id = dict.alloc();
@@ -1348,21 +1483,29 @@ fn detect_morph_spans(tl: &Timeline, dict: &mut Dict, defs: &mut Writer, report:
     Ok(spans)
 }
 
-fn morphable<'a>(kf: &'a anicraft_doc::Keyframe, next: &'a anicraft_doc::Keyframe) -> Option<(&'a Shape, &'a Shape)> {
+/// Why a shape tween can't be one `DefineMorphShape2`.
+const MORPH_UNALIGNED: &str = "whose contours don't align";
+/// SWF v19 STRAIGHTEDGERECORD / CURVEDEDGERECORD `NumBits` is UB[4], two less than the bits
+/// per value, so an edge delta holds at most 17 signed bits; a move delta (UB[5]) at most 31.
+const MORPH_TOO_LONG: &str = "with an edge too long for SWF's 17-bit edge records";
+const MAX_EDGE_BITS: u32 = 17;
+const MAX_MOVE_BITS: u32 = 31;
+
+fn morphable<'a>(kf: &'a anicraft_doc::Keyframe, next: &'a anicraft_doc::Keyframe) -> Result<(&'a Shape, &'a Shape), &'static str> {
     if kf.elements.len() != 1 || next.elements.len() != 1 {
-        return None;
+        return Err(MORPH_UNALIGNED);
     }
-    let (ElementKind::Shape(a), ElementKind::Shape(b)) = (&kf.elements[0].kind, &next.elements[0].kind) else { return None };
+    let (ElementKind::Shape(a), ElementKind::Shape(b)) = (&kf.elements[0].kind, &next.elements[0].kind) else { return Err(MORPH_UNALIGNED) };
     let fill_ok = |s: &Shape| matches!(&s.fill, None | Some(Paint::Solid(_)));
     if a.stroke.is_some() || b.stroke.is_some() || !fill_ok(a) || !fill_ok(b) {
-        return None;
+        return Err(MORPH_UNALIGNED);
     }
     morph_edges(&a.path, &b.path)?;
-    Some((a, b))
+    Ok((a, b))
 }
 
 fn emit_morph(id: u16, start: &Shape, end: &Shape, defs: &mut Writer) {
-    let Some((start_edges, end_edges, sb, eb)) = morph_edges(&start.path, &end.path) else { return };
+    let Ok((start_edges, end_edges, sb, eb)) = morph_edges(&start.path, &end.path) else { return };
 
     // Fill styles first (before the Offset field, which points past them).
     let mut fill_buf = Writer::new();
@@ -1415,13 +1558,16 @@ fn write_rect(w: &mut Writer, r: Rect) {
     w.rect(twips(r.min.x), twips(r.max.x), twips(r.min.y), twips(r.max.y));
 }
 
-/// Parallel edge streams for a morph, or `None` when the two paths don't align.
-fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect)> {
+/// A morph's start and end edge streams and bounds.
+type MorphEdges = (Vec<u8>, Vec<u8>, Rect, Rect);
+
+/// Parallel edge streams for a morph, or why the two paths can't make one.
+fn morph_edges(start: &Path, end: &Path) -> Result<MorphEdges, &'static str> {
     if start.cmds.len() != end.cmds.len() {
-        return None;
+        return Err(MORPH_UNALIGNED);
     }
     if !start.cmds.iter().zip(&end.cmds).all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b)) {
-        return None;
+        return Err(MORPH_UNALIGNED);
     }
     let mut sw = Writer::new();
     let mut ew = Writer::new();
@@ -1436,6 +1582,9 @@ fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect
                 let (sx, sy) = (twips(p.x), twips(p.y));
                 let (ex, ey) = (twips(q.x), twips(q.y));
                 let nb = signed_bits_of(&[sx, sy, ex, ey]).max(1);
+                if nb > MAX_MOVE_BITS {
+                    return Err(MORPH_TOO_LONG);
+                }
                 morph_move(&mut sw, sx, sy, nb, first);
                 morph_move(&mut ew, ex, ey, nb, false);
                 first = false;
@@ -1449,7 +1598,7 @@ fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect
                 let (ex, ey) = (twips(q.x), twips(q.y));
                 let (sdx, sdy) = (sx - ps.0, sy - ps.1);
                 let (edx, edy) = (ex - pe.0, ey - pe.1);
-                morph_straight(&mut sw, &mut ew, sdx, sdy, edx, edy);
+                morph_straight(&mut sw, &mut ew, sdx, sdy, edx, edy)?;
                 ps = (sx, sy);
                 pe = (ex, ey);
             }
@@ -1458,7 +1607,7 @@ fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect
                 let (sax, say) = (twips(p.x), twips(p.y));
                 let (ecx, ecy) = (twips(d.x), twips(d.y));
                 let (eax, eay) = (twips(q.x), twips(q.y));
-                morph_curve(&mut sw, &mut ew, scx - ps.0, scy - ps.1, sax - scx, say - scy, ecx - pe.0, ecy - pe.1, eax - ecx, eay - ecy);
+                morph_curve(&mut sw, &mut ew, [scx - ps.0, scy - ps.1, sax - scx, say - scy], [ecx - pe.0, ecy - pe.1, eax - ecx, eay - ecy])?;
                 ps = (sax, say);
                 pe = (eax, eay);
             }
@@ -1466,31 +1615,31 @@ fn morph_edges(start: &Path, end: &Path) -> Option<(Vec<u8>, Vec<u8>, Rect, Rect
                 let s_quads = cubic_quads(ps, c1, c2, p);
                 let e_quads = cubic_quads(pe, d1, d2, q);
                 if s_quads.len() != e_quads.len() {
-                    return None;
+                    return Err(MORPH_UNALIGNED);
                 }
                 for (sq, eq) in s_quads.iter().zip(&e_quads) {
                     let (qx, qy) = (sq.control.x.round() as i32, sq.control.y.round() as i32);
                     let (ax, ay) = (sq.end.x.round() as i32, sq.end.y.round() as i32);
                     let (eqx, eqy) = (eq.control.x.round() as i32, eq.control.y.round() as i32);
                     let (eax, eay) = (eq.end.x.round() as i32, eq.end.y.round() as i32);
-                    morph_curve(&mut sw, &mut ew, qx - ps.0, qy - ps.1, ax - qx, ay - qy, eqx - pe.0, eqy - pe.1, eax - eqx, eay - eqy);
+                    morph_curve(&mut sw, &mut ew, [qx - ps.0, qy - ps.1, ax - qx, ay - qy], [eqx - pe.0, eqy - pe.1, eax - eqx, eay - eqy])?;
                     ps = (ax, ay);
                     pe = (eax, eay);
                 }
             }
             (PathCmd::Close, PathCmd::Close) => {
                 if ps != start_s || pe != start_e {
-                    morph_straight(&mut sw, &mut ew, start_s.0 - ps.0, start_s.1 - ps.1, start_e.0 - pe.0, start_e.1 - pe.1);
+                    morph_straight(&mut sw, &mut ew, start_s.0 - ps.0, start_s.1 - ps.1, start_e.0 - pe.0, start_e.1 - pe.1)?;
                     ps = start_s;
                     pe = start_e;
                 }
             }
-            _ => return None,
+            _ => return Err(MORPH_UNALIGNED),
         }
     }
     sw.bits(0, 6);
     ew.bits(0, 6);
-    Some((sw.into_bytes(), ew.into_bytes(), start.bounds(), end.bounds()))
+    Ok((sw.into_bytes(), ew.into_bytes(), start.bounds(), end.bounds()))
 }
 
 fn cubic_quads(pen: (i32, i32), c1: &Vec2, c2: &Vec2, p: &Vec2) -> Vec<crate::cubic::Quad> {
@@ -1521,8 +1670,11 @@ fn morph_move(w: &mut Writer, dx: i32, dy: i32, nb: u32, with_fill: bool) {
     }
 }
 
-fn morph_straight(sw: &mut Writer, ew: &mut Writer, sdx: i32, sdy: i32, edx: i32, edy: i32) {
+fn morph_straight(sw: &mut Writer, ew: &mut Writer, sdx: i32, sdy: i32, edx: i32, edy: i32) -> Result<(), &'static str> {
     let nb = signed_bits_of(&[sdx, sdy, edx, edy]).max(2);
+    if nb > MAX_EDGE_BITS {
+        return Err(MORPH_TOO_LONG);
+    }
     sw.bit(true);
     sw.bit(true);
     sw.bits(nb - 2, 4);
@@ -1535,47 +1687,91 @@ fn morph_straight(sw: &mut Writer, ew: &mut Writer, sdx: i32, sdy: i32, edx: i32
     ew.bit(true);
     ew.sbits(edx, nb);
     ew.sbits(edy, nb);
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn morph_curve(sw: &mut Writer, ew: &mut Writer, scx: i32, scy: i32, sax: i32, say: i32, ecx: i32, ecy: i32, eax: i32, eay: i32) {
-    let nb = signed_bits_of(&[scx, scy, sax, say, ecx, ecy, eax, eay]).max(2);
-    sw.bit(true);
-    sw.bit(false);
-    sw.bits(nb - 2, 4);
-    sw.sbits(scx, nb);
-    sw.sbits(scy, nb);
-    sw.sbits(sax, nb);
-    sw.sbits(say, nb);
-    ew.bit(true);
-    ew.bit(false);
-    ew.bits(nb - 2, 4);
-    ew.sbits(ecx, nb);
-    ew.sbits(ecy, nb);
-    ew.sbits(eax, nb);
-    ew.sbits(eay, nb);
+/// A curved edge in both streams: control delta then anchor delta (`[cx, cy, ax, ay]`).
+fn morph_curve(sw: &mut Writer, ew: &mut Writer, s: [i32; 4], e: [i32; 4]) -> Result<(), &'static str> {
+    let nb = signed_bits_of(&[s[0], s[1], s[2], s[3], e[0], e[1], e[2], e[3]]).max(2);
+    if nb > MAX_EDGE_BITS {
+        return Err(MORPH_TOO_LONG);
+    }
+    for (w, v) in [(sw, s), (ew, e)] {
+        w.bit(true);
+        w.bit(false);
+        w.bits(nb - 2, 4);
+        for d in v {
+            w.sbits(d, nb);
+        }
+    }
+    Ok(())
 }
 
 // ----- sounds ---------------------------------------------------------------------------------
 
-fn emit_frame_sounds(doc: &Document, tl: &Timeline, frame: u32, dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
-    for layer in &tl.layers {
-        if layer_skipped(tl, tl.layers.iter().position(|l| l.id == layer.id).unwrap_or(0)) {
+/// A frame sound's effect as volume points, shaped over the time it is heard (its keyframe
+/// starts `k.start` on a timeline `frames` long); empty for no effect.
+fn sound_envelope(doc: &Document, fs: &anicraft_doc::FrameSound, k: &anicraft_doc::Keyframe, frames: u32) -> Vec<anicraft_doc::EnvelopePoint> {
+    if fs.effect.is_none() {
+        return Vec::new();
+    }
+    let Some(sound) = doc.sound(fs.sound) else { return Vec::new() };
+    let heard = fs.heard_seconds(sound, k.duration, frames.saturating_sub(k.start), doc.stage.fps);
+    fs.effect.points(heard)
+}
+
+/// The sound keyframes of a timeline that export, in layer order, and the timeline's length.
+struct FrameSounds<'a> {
+    keys: Vec<&'a anicraft_doc::Keyframe>,
+    frames: u32,
+}
+
+/// Collects a timeline's sound keyframes. SWF v19 SoundStreamBlock: "There may only be one
+/// SoundStreamBlock tag per SWF frame", so a stream sound that overlaps one already kept (top
+/// layer first) is left out and reported rather than written as a second stream.
+fn frame_sounds<'a>(doc: &Document, tl: &'a Timeline, report: &mut ExportReport) -> FrameSounds<'a> {
+    let mut keys = Vec::new();
+    let mut streams: Vec<(u32, u32)> = Vec::new();
+    for (idx, layer) in tl.layers.iter().enumerate() {
+        if layer_skipped(tl, idx) {
             continue;
         }
         for k in &layer.keyframes {
             let Some(fs) = &k.sound else { continue };
             let Some(sound) = doc.sound(fs.sound) else { continue };
             if fs.sync == SoundSync::Stream {
-                // A stream sound plays over its keyframe's whole span.
-                if frame >= k.start && frame < k.end() {
-                    emit_stream(doc, fs, sound, k, frame, dict, body, report)?;
+                let span = (k.start, k.end());
+                if streams.iter().any(|&(a, b)| span.0 < b && a < span.1) {
+                    report.notes.push(format!(
+                        "stream sound '{}' (frames {}-{}) overlaps another stream sound; SWF plays one stream per timeline, so it is left out",
+                        sound.name,
+                        span.0 + 1,
+                        span.1
+                    ));
+                    continue;
                 }
-            } else if k.start == frame
-                && let Ok(c) = sound_char(doc, fs.sound, dict, defs, report)
-            {
-                body.bytes(&tag(TAG_START_SOUND, &media::start_sound(c, fs.sync, fs.repeat, fs.looping)));
+                streams.push(span);
             }
+            keys.push(k.as_ref());
+        }
+    }
+    FrameSounds { keys, frames: tl.frame_count() }
+}
+
+fn emit_frame_sounds(doc: &Document, sounds: &FrameSounds<'_>, frame: u32, dict: &mut Dict, defs: &mut Writer, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+    for &k in &sounds.keys {
+        let Some(fs) = &k.sound else { continue };
+        let Some(sound) = doc.sound(fs.sound) else { continue };
+        if fs.sync == SoundSync::Stream {
+            // A stream sound plays over its keyframe's whole span.
+            if frame >= k.start && frame < k.end() {
+                emit_stream(doc, fs, sound, k, frame, dict, body, report)?;
+            }
+        } else if k.start == frame
+            && let Ok(c) = sound_char(doc, fs.sound, dict, defs, report)
+        {
+            let envelope = sound_envelope(doc, fs, k, sounds.frames);
+            body.bytes(&tag(TAG_START_SOUND, &media::start_sound(c, fs.sync, fs.repeat, fs.looping, &envelope)));
         }
     }
     Ok(())

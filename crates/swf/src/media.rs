@@ -2,7 +2,7 @@
 //! `SoundStreamHead2` and `SoundStreamBlock`.
 
 use anicraft_audio::Pcm;
-use anicraft_doc::{Bitmap, Sound, SoundSync};
+use anicraft_doc::{Bitmap, EnvelopePoint, Sound, SoundSync};
 use crate::writer::Writer;
 
 /// `DefineBitsLossless2` (format 5: premultiplied ARGB32, zlib). `char_id` is the character id.
@@ -94,16 +94,21 @@ pub(crate) fn define_sound(char_id: u16, p: &PreparedSound) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// `StartSound` with a `SoundInfo`. `sync` picks the info flags; `loop_count` is written when
-/// looping (0 loops forever for event sounds).
-pub(crate) fn start_sound(char_id: u16, sync: SoundSync, repeat: u32, looping: bool) -> Vec<u8> {
+/// A `SOUNDINFO` record (`StartSound` and `DefineButtonSound` carry one) after the sound's
+/// character id. `sync` picks the info flags; `loop_count` is written when looping (0 loops
+/// forever for event sounds). `envelope` is the effect's volume points (empty: full volume),
+/// written as SWF v19 SOUNDENVELOPE records: `Pos44` in 44 kHz samples, levels 0..=32768.
+pub(crate) fn start_sound(char_id: u16, sync: SoundSync, repeat: u32, looping: bool, envelope: &[EnvelopePoint]) -> Vec<u8> {
     let mut w = Writer::new();
     w.u16(char_id);
+    // EnvPoints is a UI8.
+    let envelope = &envelope[..envelope.len().min(usize::from(u8::MAX))];
+    let has_envelope = !envelope.is_empty();
     // SoundInfo
     w.bits(0, 2); // reserved
     w.bit(sync == SoundSync::Stop); // SyncStop
     w.bit(sync == SoundSync::Start); // SyncNoMultiple
-    w.bit(false); // HasEnvelope
+    w.bit(has_envelope); // HasEnvelope
     let has_loops = looping || repeat > 1;
     w.bit(has_loops); // HasLoops
     w.bit(false); // HasOutPoint
@@ -111,6 +116,16 @@ pub(crate) fn start_sound(char_id: u16, sync: SoundSync, repeat: u32, looping: b
     if has_loops {
         let count = if looping { 0 } else { repeat.clamp(1, 0xffff) as u16 };
         w.u16(count);
+    }
+    if has_envelope {
+        w.u8(envelope.len() as u8);
+        let level = |v: f32| if v.is_finite() { (v.clamp(0.0, 1.0) * 32768.0).round() as u16 } else { 0 };
+        for p in envelope {
+            let pos44 = if p.at.is_finite() { (p.at.max(0.0) * 44_100.0).round().min(f64::from(u32::MAX)) as u32 } else { 0 };
+            w.u32(pos44);
+            w.u16(level(p.left));
+            w.u16(level(p.right));
+        }
     }
     w.into_bytes()
 }
@@ -165,5 +180,29 @@ mod tests {
         assert_eq!(&body[0..2], &[7, 0]);
         // Format(3, 4 bits) Rate(3, 2 bits) Size(16-bit = 1) Type(mono = 0) = 0b0011_1110.
         assert_eq!(body[2], 0b0011_1110);
+    }
+
+    #[test]
+    fn a_sound_effect_writes_its_envelope() {
+        let points = [EnvelopePoint::new(0.0, 1.0, 0.0), EnvelopePoint::new(1.0, 0.0, 1.0)];
+        let plain = start_sound(3, SoundSync::Event, 1, false, &[]);
+        let shaped = start_sound(3, SoundSync::Event, 1, false, &points);
+        // SOUNDINFO flags byte: Reserved(2) SyncStop SyncNoMultiple HasEnvelope HasLoops ...
+        assert_eq!(plain[2] & 0b0000_1000, 0, "no effect, no envelope");
+        assert_ne!(shaped[2] & 0b0000_1000, 0, "an effect sets HasEnvelope");
+        assert_eq!(usize::from(shaped[3]), points.len(), "EnvPoints counts the points");
+        // Each SOUNDENVELOPE is Pos44 (UI32), LeftLevel (UI16), RightLevel (UI16).
+        assert_eq!(shaped.len(), plain.len() + 1 + points.len() * 8);
+        let rec = |i: usize| {
+            let at = 4 + i * 8;
+            let pos = u32::from_le_bytes([shaped[at], shaped[at + 1], shaped[at + 2], shaped[at + 3]]);
+            let left = u16::from_le_bytes([shaped[at + 4], shaped[at + 5]]);
+            let right = u16::from_le_bytes([shaped[at + 6], shaped[at + 7]]);
+            (pos, left, right)
+        };
+        let (p0, l0, r0) = rec(0);
+        let (p1, l1, r1) = rec(1);
+        assert!(p1 > p0, "the second point comes later");
+        assert!(l0 > r0 && r1 > l1, "the pan moves from the left channel to the right");
     }
 }

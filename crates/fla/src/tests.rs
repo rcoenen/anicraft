@@ -1717,3 +1717,26 @@ fn bitmaps_past_the_pixel_budget_are_left_out_by_their_header_and_named() {
     assert!(doc.bitmaps.is_empty());
     assert_eq!(report.names.get("bitmaps past the import's pixel budget (left out)").map(Vec::len), Some(1), "{:?}", report.names);
 }
+
+#[test]
+fn a_symbol_identifier_is_linkage_only_when_exported_for_actionscript() {
+    // After the type byte: a string, `u32 1`, the identity block, then the common settings
+    // (`u32 0`, flags, `u8`, identifier, class, URL).
+    let entry = |flags: u32| {
+        let mut c = cstr("");
+        c.extend(1u32.to_le_bytes());
+        c.extend(identity((0, 0), (0, 9)));
+        c.extend(0u32.to_le_bytes());
+        c.extend(flags.to_le_bytes());
+        c.push(0);
+        c.extend(cstr("heroClip"));
+        c.extend(cstr(""));
+        c.extend(cstr(""));
+        c
+    };
+    let exported = super::library::symbol_meta(&entry(0x107), 0).expect("reads");
+    let unticked = super::library::symbol_meta(&entry(7), 0).expect("reads");
+    assert_eq!(exported.1.as_deref(), Some("heroClip"));
+    assert_eq!(unticked.1, None, "an identifier left with Export for ActionScript off is not linkage");
+    assert_eq!(exported.0, unticked.0, "the parent folder reads either way");
+}

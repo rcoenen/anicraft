@@ -201,12 +201,15 @@ pub fn symbol_meta(contents: &[u8], after: usize) -> Option<(ItemId, Option<Stri
     r.expect(1)?;
     let (parent, _) = r.identity()?;
     let linkage = (|| {
-        let _flags = r.u32()?;
-        let _ver = r.u32()?;
+        r.u32()?;
+        let flags = r.u32()?;
         r.u8()?;
         let id_str = r.string()?;
         let class_str = r.string()?;
         let _url_str = r.string()?;
+        if !exported_for_actionscript(flags) {
+            return None;
+        }
         let chosen = if !id_str.trim().is_empty() {
             id_str.trim().to_string()
         } else if !class_str.trim().is_empty() {
@@ -217,6 +220,12 @@ pub fn symbol_meta(contents: &[u8], after: usize) -> Option<(ItemId, Option<Stri
         Some(chosen)
     })();
     Some((parent, linkage))
+}
+
+/// Whether an item's settings flags (`7`, or `0x107` with Export for ActionScript on) export it
+/// for ActionScript. An identifier left behind after the box was unticked is not linkage.
+fn exported_for_actionscript(flags: u32) -> bool {
+    flags & 0x100 != 0
 }
 
 /// A library symbol's parent folder.
@@ -287,12 +296,14 @@ fn media_at(contents: &[u8], at: usize, declared: Option<MediaKind>) -> Option<(
     // The common settings, then the class's own.
     let tail = (|| {
         r.u32()?;
-        let _flags = r.u32()?; // 7 (or 0x107 when exported for ActionScript)
+        let flags = r.u32()?; // 7 (or 0x107 when exported for ActionScript)
         r.u8()?;
         let id_str = r.string()?;
         let class_str = r.string()?;
         r.skip_string()?; // URL
-        let linkage = if !id_str.trim().is_empty() {
+        let linkage = if !exported_for_actionscript(flags) {
+            None
+        } else if !id_str.trim().is_empty() {
             Some(id_str.trim().to_string())
         } else if !class_str.trim().is_empty() {
             Some(class_str.trim().to_string())

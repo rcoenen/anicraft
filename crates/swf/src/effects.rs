@@ -23,16 +23,27 @@ pub(crate) fn blend_code(blend: BlendMode) -> Option<u8> {
     }
 }
 
+/// The most filters one `FILTERLIST` holds: SWF v19 FILTERLIST, `NumberOfFilters UI8`.
+pub(crate) const MAX_FILTERS: usize = u8::MAX as usize;
+
 /// The filters that actually draw, in order, encoded as a SWF `FILTERLIST` body (the byte
-/// count and each filter). Adjust Color becomes a ColorMatrix filter.
+/// count and each filter). Adjust Color becomes a ColorMatrix filter. Callers cap the list at
+/// [`MAX_FILTERS`] and report what they drop; this keeps the count and the records in step.
 pub(crate) fn filter_list_body(filters: &[Filter]) -> Vec<u8> {
     let mut w = Writer::new();
-    let count = filters.len().min(u8::MAX as usize);
+    let count = filters.len().min(MAX_FILTERS);
     w.u8(count as u8);
     for f in &filters[..count] {
         write_filter(&mut w, f);
     }
     w.into_bytes()
+}
+
+/// A filter angle for SWF: the document keeps degrees (`anicraft_doc::Filter`), SWF v19
+/// DROPSHADOWFILTER / BEVELFILTER / GRADIENTGLOWFILTER / GRADIENTBEVELFILTER `Angle` is a
+/// "Radian angle".
+fn angle_radians(degrees: f32) -> f32 {
+    if degrees.is_finite() { degrees.to_radians() } else { 0.0 }
 }
 
 fn write_filter(w: &mut Writer, f: &Filter) {
@@ -49,7 +60,7 @@ fn write_filter(w: &mut Writer, f: &Filter) {
             w.rgba(*color);
             w.fixed16(*blur_x);
             w.fixed16(*blur_y);
-            w.fixed16(*angle);
+            w.fixed16(angle_radians(*angle));
             w.fixed16(*distance);
             w.fixed8(*strength);
             w.bit(*inner);
@@ -74,7 +85,7 @@ fn write_filter(w: &mut Writer, f: &Filter) {
             w.rgba(*highlight_color);
             w.fixed16(*blur_x);
             w.fixed16(*blur_y);
-            w.fixed16(*angle);
+            w.fixed16(angle_radians(*angle));
             w.fixed16(*distance);
             w.fixed8(*strength);
             w.bit(*side != FilterSide::Outer); // InnerShadow
@@ -111,7 +122,7 @@ fn write_gradient_filter(w: &mut Writer, id: u8, blur_x: &f32, blur_y: &f32, str
     }
     w.fixed16(*blur_x);
     w.fixed16(*blur_y);
-    w.fixed16(*angle);
+    w.fixed16(angle_radians(*angle));
     w.fixed16(*distance);
     w.fixed8(*strength);
     w.bit(*side != FilterSide::Outer);
@@ -215,5 +226,30 @@ mod tests {
         let body = filter_list_body(&[Filter::Blur { blur_x: 5.0, blur_y: 5.0, quality: 1 }]);
         assert_eq!(body[0], 1, "one filter");
         assert_eq!(body[1], 1, "BlurFilter id");
+    }
+
+    #[test]
+    fn filter_angles_are_written_in_radians() {
+        // The document keeps degrees; a drop shadow pointing straight down (90°) must reach SWF
+        // as a quarter turn in radians, inside one full turn.
+        let shadow = Filter::DropShadow {
+            color: anicraft_doc::Rgba::BLACK,
+            blur_x: 4.0,
+            blur_y: 4.0,
+            angle: 90.0,
+            distance: 4.0,
+            strength: 1.0,
+            quality: 1,
+            inner: false,
+            knockout: false,
+            hide_object: false,
+        };
+        let body = filter_list_body(&[shadow]);
+        // Count, filter id, RGBA, BlurX, BlurY, then Angle (FIXED 16.16).
+        let at = 1 + 1 + 4 + 4 + 4;
+        let raw = i32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]);
+        let angle = raw as f32 / 65536.0;
+        assert!(angle > 0.0 && angle < std::f32::consts::TAU, "{angle} is not inside one turn of radians");
+        assert!((angle - std::f32::consts::FRAC_PI_2).abs() < 1e-3, "{angle} rad is not 90°");
     }
 }

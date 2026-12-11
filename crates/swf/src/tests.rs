@@ -2,6 +2,7 @@
 //! tag framing, and shape edge structure.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anicraft_doc::{
@@ -347,4 +348,387 @@ fn button_state_sound_emits_define_button_sound_tag_17() {
     let sound1 = u16::from_le_bytes([bs[4], bs[5]]);
     assert_eq!(sound0, 0, "Up state has no sound");
     assert!(sound1 > 0, "Over state (slot 1) must reference the defined sound");
+}
+
+// ----- review fixes -----------------------------------------------------------------------------
+
+use crate::reader::{Placed, button_records, place_object3, shape_bitmap_ids, sprite_tags};
+
+const DEFINE_MORPH_SHAPE2: u16 = 84;
+const SOUND_STREAM_BLOCK: u16 = 19;
+const SHOW_FRAME: u16 = 1;
+
+fn rect_el(doc: &mut Document, w: f32, h: f32) -> Arc<Element> {
+    let shape = Shape { path: Arc::new(GeomPath::rect(0.0, 0.0, w, h)), fill: Some(Paint::Solid(Rgba::hex(0x3366cc))), stroke: None, fill_rule: FillRule::NonZero, merge: false, warp: None, primitive: None };
+    Arc::new(Element { id: ElementId(doc.alloc_id()), name: String::new(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Shape(shape) })
+}
+
+fn keyframe(start: u32, duration: u32, elements: Vec<Arc<Element>>) -> Arc<Keyframe> {
+    let mut k = Keyframe::new(start, duration);
+    k.elements = elements;
+    Arc::new(k)
+}
+
+fn instance(id: ElementId, symbol: SymbolId, loop_mode: LoopMode, first_frame: u32, blend: BlendMode, filters: Vec<anicraft_doc::FilterEntry>) -> Arc<Element> {
+    Arc::new(Element {
+        id,
+        name: String::new(),
+        transform: GeomAffine::IDENTITY,
+        color: ColorEffect::None,
+        kind: ElementKind::Symbol { symbol, loop_mode, first_frame, blend, filters, events: Vec::new(), pivot: None },
+    })
+}
+
+fn add_symbol(doc: &mut Document, kind: SymbolKind, layers: Vec<Layer>) -> SymbolId {
+    let id = SymbolId(doc.alloc_id());
+    doc.library.push(Arc::new(Symbol { id, name: format!("Sym{}", id.0), kind, linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline { layers: layers.into_iter().map(Arc::new).collect() } }));
+    id
+}
+
+fn root_layers(doc: &mut Document, layers: Vec<Layer>) {
+    doc.timeline_mut(0).layers = layers.into_iter().map(Arc::new).collect();
+}
+
+/// The PlaceObject3 tags of `tags`, each with the frame it is on.
+fn placements(tags: &[(u16, Vec<u8>)]) -> Vec<(u32, Placed)> {
+    let mut frame = 0;
+    let mut out = Vec::new();
+    for (code, body) in tags {
+        match *code {
+            PLACE_OBJECT3 => out.push((frame, place_object3(body).expect("PlaceObject3 parses"))),
+            SHOW_FRAME => frame += 1,
+            _ => {}
+        }
+    }
+    out
+}
+
+fn blur(n: f32) -> anicraft_doc::FilterEntry {
+    anicraft_doc::FilterEntry { filter: anicraft_doc::Filter::Blur { blur_x: n, blur_y: n, quality: 1 }, enabled: true }
+}
+
+#[test]
+fn a_mask_clips_the_layers_it_masks() {
+    let mut doc = make_doc();
+    let mask_id = LayerId(doc.alloc_id());
+    let mut mask = Layer::new(mask_id, "Mask");
+    mask.kind = anicraft_doc::LayerKind::Mask;
+    mask.keyframes[0] = keyframe(0, 1, vec![rect_el(&mut doc, 40.0, 40.0)]);
+    let mut art = Layer::new(LayerId(doc.alloc_id()), "Art");
+    art.parent = Some(mask_id);
+    art.keyframes[0] = keyframe(0, 1, vec![rect_el(&mut doc, 100.0, 100.0)]);
+    root_layers(&mut doc, vec![mask, art]);
+
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    let placed = placements(&swf.tags);
+    let mask = placed.iter().map(|(_, p)| p).find(|p| p.clip.is_some()).expect("the mask is placed as a clipping layer");
+    let art = placed.iter().map(|(_, p)| p).find(|p| p.clip.is_none()).expect("the masked art is placed");
+    let clip = mask.clip.unwrap_or(0);
+    assert!(mask.depth < art.depth && art.depth <= clip, "art at {} is inside the mask's range {}..={clip}", art.depth, mask.depth);
+}
+
+#[test]
+fn an_unchanged_text_field_keeps_its_character_across_frames() {
+    let mut doc = make_doc();
+    set_frames(&mut doc, 4);
+    let block = anicraft_doc::TextBlock {
+        text: "type here".into(),
+        box_width: 120.0,
+        box_height: 20.0,
+        field: Some(anicraft_doc::TextField::new(anicraft_doc::TextKind::Input)),
+        ..anicraft_doc::TextBlock::default()
+    };
+    let el = Element { id: ElementId(doc.alloc_id()), name: "entry".into(), transform: GeomAffine::IDENTITY, color: ColorEffect::None, kind: ElementKind::Text(Arc::new(block)) };
+    Arc::make_mut(&mut Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes[0]).elements.push(Arc::new(el));
+
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    let fields = swf.tags.iter().filter(|(c, _)| *c == 37).count();
+    let placed_new = placements(&swf.tags).iter().filter(|(_, p)| p.character.is_some()).count();
+    assert_eq!(fields, 1, "one DefineEditText for a field that never changes");
+    assert_eq!(placed_new, 1, "the field is placed once, so what was typed stays");
+}
+
+#[test]
+fn placements_are_written_in_depth_order() {
+    let mut doc = make_doc();
+    let els: Vec<_> = (0..16).map(|i| rect_el(&mut doc, 10.0 + i as f32, 10.0)).collect();
+    Arc::make_mut(&mut Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes[0]).elements = els;
+    let a = export_doc(&doc, false);
+    let b = export_doc(&doc, false);
+    assert_eq!(a, b, "the same document writes the same bytes");
+    let depths: Vec<u16> = placements(&parse(&a).expect("parse").tags).iter().map(|(_, p)| p.depth).collect();
+    assert!(depths.windows(2).all(|w| w[0] < w[1]), "{depths:?}");
+}
+
+#[test]
+fn a_bitmap_fill_never_refers_to_an_undefined_character() {
+    let mut doc = make_doc();
+    let fill = Paint::Bitmap { bitmap: anicraft_doc::BitmapId(9_999), repeat: false, matrix: GeomAffine::IDENTITY };
+    add_shape(&mut doc, GeomPath::rect(0.0, 0.0, 30.0, 30.0), Some(fill), None);
+    let out = export(&doc, &ExportOptions { compress: false, ..ExportOptions::default() }).expect("export");
+    let swf = parse(&out.swf).expect("parse");
+    let defined: Vec<u16> = swf.tags.iter().filter(|(c, _)| *c == 36).map(|(_, b)| u16::from_le_bytes([b[0], b[1]])).collect();
+    for (_, body) in swf.tags.iter().filter(|(c, _)| *c == DEFINE_SHAPE4) {
+        for id in shape_bitmap_ids(&body[2..]).expect("fill styles parse") {
+            assert!(defined.contains(&id), "bitmap fill refers to undefined character {id}");
+        }
+    }
+    assert!(out.report.notes.iter().any(|n| n.contains("bitmap")), "the missing bitmap is reported: {:?}", out.report.notes);
+}
+
+#[test]
+fn too_many_filters_are_capped_and_reported() {
+    let mut doc = make_doc();
+    let empty = Layer::new(LayerId(doc.alloc_id()), "L");
+    let clip = add_symbol(&mut doc, SymbolKind::MovieClip, vec![empty]);
+    let id = ElementId(doc.alloc_id());
+    let filters: Vec<_> = (0..300).map(|i| blur(i as f32 % 10.0)).collect();
+    let inst = instance(id, clip, LoopMode::Loop, 0, BlendMode::Normal, filters.clone());
+    Arc::make_mut(&mut Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes[0]).elements.push(inst);
+    let out = export(&doc, &ExportOptions { compress: false, ..ExportOptions::default() }).expect("export");
+    let swf = parse(&out.swf).expect("parse");
+    let written = placements(&swf.tags).iter().find_map(|(_, p)| p.filters).expect("a filter list");
+    assert!(usize::from(written) < filters.len(), "the list is capped at what a UI8 counts");
+    assert!(out.report.notes.iter().any(|n| n.contains("filters")), "the dropped filters are reported: {:?}", out.report.notes);
+}
+
+#[test]
+fn removing_an_instances_filters_clears_them_in_the_player() {
+    let mut doc = make_doc();
+    let empty = Layer::new(LayerId(doc.alloc_id()), "L");
+    let clip = add_symbol(&mut doc, SymbolKind::MovieClip, vec![empty]);
+    let id = ElementId(doc.alloc_id());
+    let mut layer = Layer::new(LayerId(doc.alloc_id()), "L");
+    layer.keyframes = vec![
+        keyframe(0, 1, vec![instance(id, clip, LoopMode::Loop, 0, BlendMode::Normal, vec![blur(4.0)])]),
+        keyframe(1, 1, vec![instance(id, clip, LoopMode::Loop, 0, BlendMode::Normal, Vec::new())]),
+    ];
+    root_layers(&mut doc, vec![layer]);
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    let placed = placements(&swf.tags);
+    let (_, later) = placed.iter().find(|(f, _)| *f == 1).expect("frame 2 updates the instance");
+    assert!(later.moved && later.character.is_none(), "frame 2 modifies the same instance");
+    assert_eq!(later.filters, Some(0), "an empty filter list clears the old filters");
+}
+
+fn shape_tween_doc(end_size: f32, opacity: f32) -> Document {
+    let mut doc = make_doc();
+    let mut layer = Layer::new(LayerId(doc.alloc_id()), "Tween");
+    let mut start = Keyframe::new(0, 4);
+    start.elements = vec![rect_el(&mut doc, 40.0, 40.0)];
+    start.tween = Some(anicraft_doc::Tween { kind: anicraft_doc::TweenKind::Shape, ..anicraft_doc::Tween::default() });
+    layer.keyframes = vec![Arc::new(start), keyframe(4, 1, vec![rect_el(&mut doc, end_size, end_size)])];
+    layer.opacity = opacity;
+    root_layers(&mut doc, vec![layer]);
+    doc
+}
+
+#[test]
+fn a_morph_keeps_its_layers_opacity() {
+    let doc = shape_tween_doc(80.0, 0.5);
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    let morph = swf.tags.iter().find(|(c, _)| *c == DEFINE_MORPH_SHAPE2).map(|(_, b)| u16::from_le_bytes([b[0], b[1]])).expect("a morph shape");
+    let placed = placements(&swf.tags);
+    let p = placed.iter().map(|(_, p)| p).find(|p| p.character == Some(morph)).expect("the morph is placed");
+    assert!(p.alpha_mul.is_some_and(|a| a < 256), "a half-opaque layer fades its morph: {:?}", p.alpha_mul);
+}
+
+#[test]
+fn a_morph_edge_too_long_for_swf_falls_back_to_frames_and_is_reported() {
+    // 5000 px is 100 000 twips: more than the 17 signed bits an edge record holds.
+    let doc = shape_tween_doc(5_000.0, 1.0);
+    let out = export(&doc, &ExportOptions { compress: false, ..ExportOptions::default() }).expect("export");
+    let swf = parse(&out.swf).expect("parse");
+    assert!(!swf.tags.iter().any(|(c, _)| *c == DEFINE_MORPH_SHAPE2), "no morph with truncated edges");
+    assert!(out.report.notes.iter().any(|n| n.contains("17-bit")), "{:?}", out.report.notes);
+    for (_, body) in swf.tags.iter().filter(|(c, _)| *c == DEFINE_SHAPE4) {
+        shape_edges(&body[2..]).expect("the per-frame shapes parse");
+    }
+}
+
+/// A three-frame graphic (a different shape on each frame) placed for three frames.
+fn graphic_doc(loop_mode: LoopMode, first_frame: u32) -> Document {
+    let mut doc = make_doc();
+    let mut inner = Layer::new(LayerId(doc.alloc_id()), "Frames");
+    inner.keyframes = (0..3).map(|f| keyframe(f, 1, vec![rect_el(&mut doc, 10.0 + 10.0 * f as f32, 10.0)])).collect();
+    let g = add_symbol(&mut doc, SymbolKind::Graphic, vec![inner]);
+    let mut layer = Layer::new(LayerId(doc.alloc_id()), "L");
+    let id = ElementId(doc.alloc_id());
+    layer.keyframes = vec![keyframe(0, 3, vec![instance(id, g, loop_mode, first_frame, BlendMode::Normal, Vec::new())])];
+    root_layers(&mut doc, vec![layer]);
+    doc
+}
+
+#[test]
+fn a_graphic_keeps_its_first_frame_and_loop_mode() {
+    let doc = graphic_doc(LoopMode::Loop, 1);
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    let sprite_frames: HashMap<u16, u16> = swf.tags.iter().filter(|(c, _)| *c == DEFINE_SPRITE).map(|(_, b)| {
+        let (id, frames, _) = sprite_tags(b).expect("sprite parses");
+        (id, frames)
+    }).collect();
+    let placed = placements(&swf.tags);
+    let chars: Vec<(u32, u16, bool)> = placed.iter().filter_map(|(f, p)| p.character.map(|c| (*f, c, p.moved))).collect();
+    assert_eq!(chars.len(), 3, "each frame shows the graphic's own frame: {chars:?}");
+    assert!(chars.windows(2).all(|w| w[0].1 != w[1].1), "the shown frame changes every frame: {chars:?}");
+    assert!(chars[1..].iter().all(|c| c.2), "later frames replace the object at its depth: {chars:?}");
+    assert!(chars.iter().all(|c| sprite_frames.get(&c.1) == Some(&1)), "each is one frame of the graphic");
+
+    // Play once from frame 2 of 3: it reaches the last frame and stays there.
+    let doc = graphic_doc(LoopMode::PlayOnce, 1);
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    let shown: Vec<u16> = placements(&swf.tags).iter().filter_map(|(_, p)| p.character).collect();
+    assert_eq!(shown.len(), 2, "frames 2 and 3, then it holds: {shown:?}");
+}
+
+#[test]
+fn a_single_frame_graphic_keeps_its_childrens_blend_modes() {
+    let mut doc = make_doc();
+    let empty = Layer::new(LayerId(doc.alloc_id()), "L");
+    let clip = add_symbol(&mut doc, SymbolKind::MovieClip, vec![empty]);
+    let mut inner = Layer::new(LayerId(doc.alloc_id()), "Inner");
+    let child = ElementId(doc.alloc_id());
+    inner.keyframes[0] = keyframe(0, 1, vec![instance(child, clip, LoopMode::Loop, 0, BlendMode::Multiply, Vec::new())]);
+    let g = add_symbol(&mut doc, SymbolKind::Graphic, vec![inner]);
+    let id = ElementId(doc.alloc_id());
+    Arc::make_mut(&mut Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes[0]).elements.push(instance(id, g, LoopMode::SingleFrame, 0, BlendMode::Normal, Vec::new()));
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    let blended = swf.tags.iter().filter(|(c, _)| *c == DEFINE_SPRITE).any(|(_, b)| {
+        let (_, _, tags) = sprite_tags(b).expect("sprite parses");
+        placements(&tags).iter().any(|(_, p)| p.blend.is_some())
+    });
+    assert!(blended, "the snapshot places its child with its blend mode");
+}
+
+#[test]
+fn a_button_state_keeps_its_layers_opacity() {
+    let mut doc = make_doc();
+    let mut up = Layer::new(LayerId(doc.alloc_id()), "Up");
+    up.keyframes[0] = keyframe(0, 1, vec![rect_el(&mut doc, 30.0, 30.0)]);
+    up.opacity = 0.4;
+    let btn = add_symbol(&mut doc, SymbolKind::Button, vec![up]);
+    let id = ElementId(doc.alloc_id());
+    Arc::make_mut(&mut Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes[0]).elements.push(instance(id, btn, LoopMode::Loop, 0, BlendMode::Normal, Vec::new()));
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    let body = swf.tags.iter().find(|(c, _)| *c == 34).map(|(_, b)| b.as_slice()).expect("DefineButton2");
+    let records = button_records(body).expect("records parse");
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|(_, a)| a.is_some_and(|a| a < 256)), "{records:?}");
+}
+
+#[test]
+fn overlapping_stream_sounds_write_one_stream_and_report_the_other() {
+    let mut doc = make_doc();
+    let samples: Vec<f32> = (0..8_000).map(|i| ((i % 50) as f32 / 50.0) - 0.5).collect();
+    let mut layers = Vec::new();
+    for name in ["a.wav", "b.wav"] {
+        let sid = anicraft_doc::SoundId(doc.alloc_id());
+        let wav = anicraft_audio::wav::encode(11_025, 1, &samples, anicraft_audio::wav::Bits::Int16);
+        doc.sounds.push(Arc::new(anicraft_doc::Sound::from_data(sid, name, wav).expect("wav")));
+        let mut fs = anicraft_doc::FrameSound::new(sid);
+        fs.sync = anicraft_doc::SoundSync::Stream;
+        let mut k = Keyframe::new(0, 4);
+        k.sound = Some(fs);
+        let mut layer = Layer::new(LayerId(doc.alloc_id()), name);
+        layer.keyframes = vec![Arc::new(k)];
+        layers.push(layer);
+    }
+    root_layers(&mut doc, layers);
+    let out = export(&doc, &ExportOptions { compress: false, ..ExportOptions::default() }).expect("export");
+    let swf = parse(&out.swf).expect("parse");
+    let mut per_frame = vec![0usize];
+    for (c, _) in &swf.tags {
+        match *c {
+            SOUND_STREAM_BLOCK => *per_frame.last_mut().expect("a frame") += 1,
+            SHOW_FRAME => per_frame.push(0),
+            _ => {}
+        }
+    }
+    assert!(per_frame.iter().any(|&n| n > 0), "the kept stream plays");
+    assert!(per_frame.iter().all(|&n| n <= 1), "one SoundStreamBlock per frame: {per_frame:?}");
+    assert!(out.report.notes.iter().any(|n| n.contains("stream")), "{:?}", out.report.notes);
+}
+
+#[test]
+fn a_linked_symbol_made_only_from_code_is_still_defined() {
+    let mut doc = make_doc();
+    let mut inner = Layer::new(LayerId(doc.alloc_id()), "L");
+    inner.keyframes[0] = keyframe(0, 1, vec![rect_el(&mut doc, 20.0, 20.0)]);
+    let sid = add_symbol(&mut doc, SymbolKind::MovieClip, vec![inner]);
+    let sym = doc.library.iter_mut().find(|s| s.id == sid).expect("symbol");
+    Arc::make_mut(sym).linkage = Some(anicraft_doc::Linkage { class: "Hero".into(), base: String::new() });
+
+    let out = export(&doc, &ExportOptions { compress: false, script_target: anicraft_doc::publish::SwfScriptTarget::ActionScript3, ..ExportOptions::default() }).expect("export");
+    let swf = parse(&out.swf).expect("parse");
+    let (char_id, _) = out.symbol_classes.iter().find(|(_, c)| c == "Hero").expect("Hero is listed for SymbolClass");
+    assert!(
+        swf.tags.iter().any(|(c, b)| *c == DEFINE_SPRITE && u16::from_le_bytes([b[0], b[1]]) == *char_id),
+        "Hero's DefineSprite is written though nothing places it"
+    );
+}
+
+fn button_with_over_sound(effect: anicraft_doc::SoundEffect) -> Vec<u8> {
+    let mut doc = make_doc();
+    let sid = anicraft_doc::SoundId(doc.alloc_id());
+    let wav = anicraft_audio::wav::encode(11_025, 1, &[0.0, 0.25, -0.25, 0.0], anicraft_audio::wav::Bits::Int16);
+    doc.sounds.push(Arc::new(anicraft_doc::Sound::from_data(sid, "blip.wav", wav).expect("wav")));
+    let mut btn_layer = Layer::new(LayerId(doc.alloc_id()), "States");
+    let mut over = Keyframe::new(1, 1);
+    let mut fs = anicraft_doc::FrameSound::new(sid);
+    fs.effect = effect;
+    over.sound = Some(fs);
+    btn_layer.keyframes.push(Arc::new(over));
+    let btn = add_symbol(&mut doc, SymbolKind::Button, vec![btn_layer]);
+    let id = ElementId(doc.alloc_id());
+    Arc::make_mut(&mut Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes[0]).elements.push(instance(id, btn, LoopMode::Loop, 0, BlendMode::Normal, Vec::new()));
+    let swf = parse(&export_doc(&doc, false)).expect("parse");
+    swf.tags.iter().find(|(c, _)| *c == 17).map(|(_, b)| b.clone()).expect("DefineButtonSound tag 17")
+}
+
+#[test]
+fn a_button_sound_keeps_its_effect() {
+    // Button id, slot 0 (none), slot 1's sound id, then its SOUNDINFO flags byte.
+    let plain = button_with_over_sound(anicraft_doc::SoundEffect::None);
+    let faded = button_with_over_sound(anicraft_doc::SoundEffect::FadeIn);
+    assert_eq!(plain[6] & 0b0000_1000, 0, "no effect, no envelope");
+    assert_ne!(faded[6] & 0b0000_1000, 0, "a fade writes an envelope");
+    assert!(faded.len() > plain.len());
+}
+
+/// AS2 statements whose bytecode runs past what a UI16 offset reaches.
+fn long_handler_body() -> String {
+    "n = 12345;".repeat(9_000)
+}
+
+#[test]
+fn button_handlers_too_long_for_swf_are_reported_not_mis_sized() {
+    let mut doc = make_doc();
+    let mut up = Layer::new(LayerId(doc.alloc_id()), "Up");
+    up.keyframes[0] = keyframe(0, 1, vec![rect_el(&mut doc, 30.0, 30.0)]);
+    let btn = add_symbol(&mut doc, SymbolKind::Button, vec![up]);
+    let id = ElementId(doc.alloc_id());
+    let body = long_handler_body();
+    doc.set_instance_script(id, format!("on (press) {{ {body} }}\non (release) {{ {body} }}\non (rollOver) {{ n = 1; }}"));
+    Arc::make_mut(&mut Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes[0]).elements.push(instance(id, btn, LoopMode::Loop, 0, BlendMode::Normal, Vec::new()));
+    let out = export(&doc, &ExportOptions { compress: false, ..ExportOptions::default() }).expect("export");
+    assert!(out.report.notes.iter().any(|n| n.contains("too long")), "{:?}", out.report.notes);
+
+    // Walk the BUTTONCONDACTION chain: every CondActionSize lands on the next record inside
+    // the tag, and the record marked last (size 0) is reached.
+    let swf = parse(&out.swf).expect("parse");
+    let tag = swf.tags.iter().find(|(c, _)| *c == 34).map(|(_, b)| b.as_slice()).expect("DefineButton2");
+    let action_offset = usize::from(u16::from_le_bytes([tag[3], tag[4]]));
+    assert!(action_offset > 0, "the handlers that fit are kept");
+    let mut at = 3 + action_offset;
+    let mut records = 0;
+    loop {
+        let size = usize::from(u16::from_le_bytes([tag[at], tag[at + 1]]));
+        records += 1;
+        if size == 0 {
+            break;
+        }
+        at += size;
+        assert!(at + 4 <= tag.len(), "CondActionSize points past the tag");
+    }
+    assert_eq!(records, 2, "the short handler and one long handler (last) remain");
 }
