@@ -96,13 +96,11 @@ impl<'a> Reader<'a> {
         Ok(b)
     }
 
+    /// A `string_info` (AVM2 Overview §4.4): a u30 size and exactly `size` UTF-8 bytes, with
+    /// no terminator.
     fn string(&mut self) -> Result<(), Issue> {
         let n = self.u30()? as usize;
         self.bytes(n)?;
-        let end = self.u8()?;
-        if end != 0 {
-            return Err(Issue { offset: self.pos - 1, message: "string is not zero-terminated".into() });
-        }
         Ok(())
     }
 }
@@ -1042,6 +1040,20 @@ mod tests {
     #[test]
     fn u30_rejects_five_byte_overflow() {
         assert!(read_u30(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 0).is_none());
+    }
+
+    #[test]
+    fn pool_strings_are_read_without_a_terminator() {
+        // A minimal abcFile laid out by hand from AVM2 Overview §4.2 and §4.4: one string
+        // "hi" as `u30 size, u8 utf8[size]`, followed directly by the namespace pool count.
+        let abc = [
+            16, 0, 46, 0, // minor, major
+            1, 1, 1, // int, uint, double pools: only the reserved entry
+            2, 2, b'h', b'i', // string pool: the reserved entry and "hi"
+            1, 1, 1, // namespace, namespace-set and multiname pools
+            0, 0, 0, 0, 0, // methods, metadata, classes, scripts, bodies
+        ];
+        assert_eq!(verify(&abc), Vec::new());
     }
 
     #[test]

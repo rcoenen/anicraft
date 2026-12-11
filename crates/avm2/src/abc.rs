@@ -421,10 +421,11 @@ fn write_u30(out: &mut Vec<u8>, mut v: u32) {
     }
 }
 
+/// A `string_info` (AVM2 Overview §4.4): a u30 byte length and exactly that many UTF-8
+/// bytes, with no terminator.
 fn write_string(out: &mut Vec<u8>, s: &str) {
     write_u30(out, s.len() as u32);
     out.extend_from_slice(s.as_bytes());
-    out.push(0);
 }
 
 fn write_multiname(out: &mut Vec<u8>, m: &Multiname) {
@@ -647,6 +648,20 @@ mod tests {
             assert_eq!(got, v);
             assert_eq!(n, out.len());
         }
+    }
+
+    #[test]
+    fn a_pool_string_is_its_length_prefix_and_bytes_only() {
+        // string_info is `u30 size, u8 utf8[size]` (AVM2 Overview §4.4): no terminator, so
+        // adding one string grows the file by exactly its prefix and its bytes.
+        let empty = Abc::new().write();
+        let mut a = Abc::new();
+        a.intern_string("hello");
+        let with_string = a.write();
+        let mut prefix = Vec::new();
+        write_u30(&mut prefix, "hello".len() as u32);
+        assert_eq!(with_string.len() - empty.len(), prefix.len() + "hello".len());
+        assert!(crate::verify::verify(&with_string).is_empty());
     }
 
     #[test]
