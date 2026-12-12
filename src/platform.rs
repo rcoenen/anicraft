@@ -1115,11 +1115,22 @@ pub fn opening_place(ctx: &egui::Context, at: Option<egui::Pos2>, size: egui::Ve
     }
 }
 
-/// Once a frame, from inside a window of its own: when the window system says the window is on
-/// no screen (a display was unplugged while it was open, or its saved place was on one that is
-/// gone), moves it over the editor and returns the new corner and inner size to remember. Only
-/// macOS reports a window on no screen (winit's `current_monitor` is `None` there); Windows and
-/// X11 name the nearest screen, which is why [`opening_place`] also judges the saved corner.
+/// Whether an open window at `outer` is on a connected display. macOS reports `monitor == None`
+/// when a window is off every screen; Windows and X11 name the nearest display instead, so when
+/// the connected displays are known, a window whose title bar lies on none of them is also
+/// treated as off-screen.
+fn window_on_screen(outer: egui::Rect, monitor: Option<egui::Vec2>, displays: &[egui::Rect]) -> OnScreen {
+    match on_screen(monitor, true) {
+        OnScreen::Yes if !displays.is_empty() && !shows_on(outer.min, extent(outer), displays) => OnScreen::No,
+        other => other,
+    }
+}
+
+/// Once a frame, from inside a window of its own: when the window is on no connected screen
+/// (a display was unplugged while it was open, or its saved place was on one that is gone),
+/// moves it over the editor and returns the new corner and inner size to remember. macOS
+/// reports `monitor == None` directly; on Windows and X11 winit names the nearest screen, so
+/// [`window_on_screen`] also checks `outer` against the connected displays.
 pub fn bring_stray_back(ctx: &egui::Context, stray: &mut Stray) -> Option<(egui::Pos2, egui::Vec2)> {
     if !window_positions() {
         return None;
@@ -1131,14 +1142,15 @@ pub fn bring_stray_back(ctx: &egui::Context, stray: &mut Stray) -> Option<(egui:
     let (main, main_monitor) = editor_window(ctx)?;
     // Nowhere to bring it to while the editor itself reports no screen.
     main_monitor?;
-    let on = on_screen(monitor, true);
+    let displays = displays(ctx);
+    let on = window_on_screen(outer, monitor, &displays);
     if stray.watching() {
         ctx.request_repaint_after_for(std::time::Duration::from_millis(100), egui::ViewportId::ROOT);
     }
     if !stray.lost(on) {
         return None;
     }
-    let (at, size) = bring_back(outer.min, extent(outer), main, main_monitor, &displays(ctx), on)?;
+    let (at, size) = bring_back(outer.min, extent(outer), main, main_monitor, &displays, on)?;
     // The window is shrunk by the same amount in its content: its title bar stays what it was.
     let inner_size = (extent(inner) - (extent(outer) - size)).max(egui::vec2(1.0, 1.0));
     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at));
@@ -1874,6 +1886,18 @@ mod tests {
         assert_eq!(on_screen(Some(egui::vec2(1920.0, 1080.0)), true), OnScreen::Yes);
         assert_eq!(on_screen(None, true), OnScreen::No);
         assert_eq!(on_screen(None, false), OnScreen::Unknown, "a minimized window has no place to judge");
+    }
+
+    #[test]
+    fn an_open_window_off_every_display_is_lost_even_when_a_nearest_monitor_is_reported() {
+        let one = [egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0))];
+        let screen = Some(egui::vec2(1920.0, 1080.0));
+        let off = egui::Rect::from_min_size(egui::pos2(2400.0, 120.0), egui::vec2(480.0, 360.0));
+        let on_first = egui::Rect::from_min_size(egui::pos2(200.0, 120.0), egui::vec2(480.0, 360.0));
+        // Windows and X11 report the nearest display's size even after the window's own display is gone.
+        assert_eq!(window_on_screen(off, screen, &one), OnScreen::No);
+        assert_eq!(window_on_screen(on_first, screen, &one), OnScreen::Yes);
+        assert_eq!(window_on_screen(off, screen, &[]), OnScreen::Yes, "without display bounds, trust the monitor report");
     }
 
     #[test]
