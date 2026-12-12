@@ -422,10 +422,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, height: f32) {
             let key = RowKey::Script(script.owner, script.layer, script.frame);
             app.script_nav.cursor = Some(key);
             go(app, &script);
-            // From the keyboard the editor takes the focus, as the script is what was asked for.
-            match app.script_nav.editor.filter(|_| keyboard) {
-                Some(editor) => ctx.memory_mut(|m| m.request_focus(editor)),
-                None => app.script_nav.pending = Some(key),
+            // From the keyboard the editor takes the focus, settled after the Frame tab draws in
+            // this pass (`finish_hop`) so a freshly drawn editor is focused too.
+            if keyboard {
+                app.script_nav.hop = Some(pass);
+            } else {
+                app.script_nav.pending = Some(key);
             }
         }
         None => {}

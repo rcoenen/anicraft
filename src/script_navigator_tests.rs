@@ -426,3 +426,16 @@ fn alt_f9_is_the_apps_again_once_the_tree_is_closed() {
     assert!(ui.app.panel_visible(crate::dock::Panel::Actions), "Alt+F9 reaches the app and opens the panel");
     assert!(!ui.in_tree(), "and reopening it does not move the keyboard into the tree: on {:?}", ui.focused_label());
 }
+
+#[test]
+fn enter_on_a_script_focuses_the_editor_drawn_later_in_the_same_pass() {
+    let mut ui = open_panel(movie());
+    ui.act(ui.row("“menu”"), Action::Focus);
+    ui.press(Key::ArrowDown, Modifiers::NONE);
+    assert!(ui.focused_label().is_some_and(|l| l.contains("“show”")));
+    // Simulate a pass where the editor's id isn't known until the Frame tab draws (e.g. first
+    // pass or after a layout switch): Enter must still land in the editor via `finish_hop`.
+    ui.app.script_nav.editor = None;
+    ui.press(Key::Enter, Modifiers::NONE);
+    assert_eq!(ui.focused_label().as_deref(), Some("Frame script"), "Enter focuses the editor drawn later in the same pass");
+}
