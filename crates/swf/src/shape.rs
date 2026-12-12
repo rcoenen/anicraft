@@ -308,66 +308,78 @@ fn write_count(w: &mut Writer, n: usize) {
     }
 }
 
+struct RecordCursor {
+    pen: (i32, i32),
+    /// Current style slots (1-based values, 0 = none): fill0, fill1, line.
+    state: (u32, u32, u32),
+    fill_bits: u32,
+    line_bits: u32,
+}
+
+struct StyleChange {
+    move_delta: Option<(i32, i32)>,
+    fill0: Option<u32>,
+    fill1: Option<u32>,
+    line: Option<u32>,
+}
+
 fn write_records(w: &mut Writer, input: &ShapeInput<'_>, layer_fill: &[u32], layer_line: &[u32], fill_bits: u32, line_bits: u32) {
-    let mut pen = (0i32, 0i32);
-    // Current style slots (1-based values, 0 = none): fill0, fill1, line.
-    let mut state = (0u32, 0u32, 0u32);
+    let mut cur = RecordCursor { pen: (0, 0), state: (0, 0, 0), fill_bits, line_bits };
     for (i, layer) in input.layers.iter().enumerate() {
         let tf0 = layer_fill[i];
         let tf1 = 0;
         let tl = layer_line[i];
-        emit_path(w, layer.path, &mut pen, (tf0, tf1), tl, &mut state, fill_bits, line_bits);
+        emit_path(w, layer.path, (tf0, tf1), tl, &mut cur);
     }
     w.bits(0, 6); // EndShapeRecord
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_path(w: &mut Writer, path: &Path, pen: &mut (i32, i32), target_fill: (u32, u32), target_line: u32, cur: &mut (u32, u32, u32), fill_bits: u32, line_bits: u32) {
+fn emit_path(w: &mut Writer, path: &Path, target_fill: (u32, u32), target_line: u32, cur: &mut RecordCursor) {
     let (tf0, tf1) = target_fill;
     // Emit one style change at the path's first MoveTo; later MoveTos carry the same style.
     let mut first = true;
-    let mut subpath_start = *pen;
+    let mut subpath_start = cur.pen;
     for cmd in &path.cmds {
         match *cmd {
             PathCmd::MoveTo(p) => {
                 let (px, py) = (twips(p.x), twips(p.y));
                 if first {
                     // Set any changed style slots alongside the move.
-                    let mut c0 = None;
-                    let mut c1 = None;
-                    let mut cl = None;
-                    if tf0 != cur.0 {
-                        c0 = Some(tf0);
-                        cur.0 = tf0;
+                    let mut fill0 = None;
+                    let mut fill1 = None;
+                    let mut line = None;
+                    if tf0 != cur.state.0 {
+                        fill0 = Some(tf0);
+                        cur.state.0 = tf0;
                     }
-                    if tf1 != cur.1 {
-                        c1 = Some(tf1);
-                        cur.1 = tf1;
+                    if tf1 != cur.state.1 {
+                        fill1 = Some(tf1);
+                        cur.state.1 = tf1;
                     }
-                    if target_line != cur.2 {
-                        cl = Some(target_line);
-                        cur.2 = target_line;
+                    if target_line != cur.state.2 {
+                        line = Some(target_line);
+                        cur.state.2 = target_line;
                     }
                     // SWF STYLECHANGERECORD MoveDeltaX/Y are absolute coordinates from shape origin.
-                    style_change(w, Some((px, py)), c0, c1, cl, fill_bits, line_bits);
+                    style_change(w, StyleChange { move_delta: Some((px, py)), fill0, fill1, line }, cur.fill_bits, cur.line_bits);
                     first = false;
                 } else {
-                    style_change(w, Some((px, py)), None, None, None, fill_bits, line_bits);
+                    style_change(w, StyleChange { move_delta: Some((px, py)), fill0: None, fill1: None, line: None }, cur.fill_bits, cur.line_bits);
                 }
-                *pen = (px, py);
+                cur.pen = (px, py);
                 subpath_start = (px, py);
             }
             PathCmd::LineTo(p) => {
                 let (px, py) = (twips(p.x), twips(p.y));
-                straight_edge(w, px - pen.0, py - pen.1);
-                *pen = (px, py);
+                straight_edge(w, px - cur.pen.0, py - cur.pen.1);
+                cur.pen = (px, py);
             }
             PathCmd::QuadTo(c, p) => {
                 let (cx, cy) = (twips(c.x), twips(c.y));
                 let (px, py) = (twips(p.x), twips(p.y));
                 // SWF CURVEDEDGERECORD: control is delta from pen; anchor is delta from control.
-                curved_edge(w, cx - pen.0, cy - pen.1, px - cx, py - cy);
-                *pen = (px, py);
+                curved_edge(w, cx - cur.pen.0, cy - cur.pen.1, px - cx, py - cy);
+                cur.pen = (px, py);
             }
             PathCmd::CubicTo(c1, c2, p) => {
                 let (c1x, c1y) = (twips(c1.x), twips(c1.y));
@@ -375,7 +387,7 @@ fn emit_path(w: &mut Writer, path: &Path, pen: &mut (i32, i32), target_fill: (u3
                 let (px, py) = (twips(p.x), twips(p.y));
                 let mut quads = Vec::new();
                 cubic_to_quads(
-                    Vec2::new(pen.0 as f32, pen.1 as f32),
+                    Vec2::new(cur.pen.0 as f32, cur.pen.1 as f32),
                     Vec2::new(c1x as f32, c1y as f32),
                     Vec2::new(c2x as f32, c2y as f32),
                     Vec2::new(px as f32, py as f32),
@@ -385,41 +397,40 @@ fn emit_path(w: &mut Writer, path: &Path, pen: &mut (i32, i32), target_fill: (u3
                 for q in quads {
                     let (qx, qy) = (q.control.x.round() as i32, q.control.y.round() as i32);
                     let (ax, ay) = (q.end.x.round() as i32, q.end.y.round() as i32);
-                    curved_edge(w, qx - pen.0, qy - pen.1, ax - qx, ay - qy);
-                    *pen = (ax, ay);
+                    curved_edge(w, qx - cur.pen.0, qy - cur.pen.1, ax - qx, ay - qy);
+                    cur.pen = (ax, ay);
                 }
             }
             PathCmd::Close => {
-                if *pen != subpath_start {
-                    straight_edge(w, subpath_start.0 - pen.0, subpath_start.1 - pen.1);
-                    *pen = subpath_start;
+                if cur.pen != subpath_start {
+                    straight_edge(w, subpath_start.0 - cur.pen.0, subpath_start.1 - cur.pen.1);
+                    cur.pen = subpath_start;
                 }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn style_change(w: &mut Writer, move_delta: Option<(i32, i32)>, fill0: Option<u32>, fill1: Option<u32>, line: Option<u32>, fill_bits: u32, line_bits: u32) {
+fn style_change(w: &mut Writer, change: StyleChange, fill_bits: u32, line_bits: u32) {
     w.bit(false); // TypeFlag = 0 (style change)
     w.bit(false); // StateNewStyles = 0
-    w.bit(line.is_some()); // StateLineStyle
-    w.bit(fill1.is_some()); // StateFillStyle1
-    w.bit(fill0.is_some()); // StateFillStyle0
-    w.bit(move_delta.is_some()); // StateMoveTo
-    if let Some((dx, dy)) = move_delta {
+    w.bit(change.line.is_some()); // StateLineStyle
+    w.bit(change.fill1.is_some()); // StateFillStyle1
+    w.bit(change.fill0.is_some()); // StateFillStyle0
+    w.bit(change.move_delta.is_some()); // StateMoveTo
+    if let Some((dx, dy)) = change.move_delta {
         let nb = signed_bits_of(&[dx, dy]).max(1);
         w.bits(nb, 5);
         w.sbits(dx, nb);
         w.sbits(dy, nb);
     }
-    if let Some(v) = fill0 {
+    if let Some(v) = change.fill0 {
         w.bits(v, fill_bits);
     }
-    if let Some(v) = fill1 {
+    if let Some(v) = change.fill1 {
         w.bits(v, fill_bits);
     }
-    if let Some(v) = line {
+    if let Some(v) = change.line {
         w.bits(v, line_bits);
     }
 }

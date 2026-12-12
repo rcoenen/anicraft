@@ -95,10 +95,18 @@ fn write_filter(w: &mut Writer, f: &Filter) {
             w.bits(u32::from(*quality), 4);
         }
         Filter::GradientGlow { blur_x, blur_y, strength, quality, angle, distance, stops, side, knockout } => {
-            write_gradient_filter(w, 4, blur_x, blur_y, strength, quality, angle, distance, stops, side, knockout);
+            write_gradient_filter(
+                w,
+                4,
+                &GradientFilter { blur_x: *blur_x, blur_y: *blur_y, strength: *strength, quality: *quality, angle: *angle, distance: *distance, stops, side: *side, knockout: *knockout },
+            );
         }
         Filter::GradientBevel { blur_x, blur_y, strength, quality, angle, distance, stops, side, knockout } => {
-            write_gradient_filter(w, 7, blur_x, blur_y, strength, quality, angle, distance, stops, side, knockout);
+            write_gradient_filter(
+                w,
+                7,
+                &GradientFilter { blur_x: *blur_x, blur_y: *blur_y, strength: *strength, quality: *quality, angle: *angle, distance: *distance, stops, side: *side, knockout: *knockout },
+            );
         }
         Filter::AdjustColor { brightness, contrast, saturation, hue } => {
             w.u8(6);
@@ -109,9 +117,20 @@ fn write_filter(w: &mut Writer, f: &Filter) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn write_gradient_filter(w: &mut Writer, id: u8, blur_x: &f32, blur_y: &f32, strength: &f32, quality: &u8, angle: &f32, distance: &f32, stops: &[anicraft_doc::GradientStop], side: &FilterSide, knockout: &bool) {
-    let stops: Vec<&anicraft_doc::GradientStop> = stops.iter().take(15).collect();
+struct GradientFilter<'a> {
+    blur_x: f32,
+    blur_y: f32,
+    strength: f32,
+    quality: u8,
+    angle: f32,
+    distance: f32,
+    stops: &'a [anicraft_doc::GradientStop],
+    side: FilterSide,
+    knockout: bool,
+}
+
+fn write_gradient_filter(w: &mut Writer, id: u8, f: &GradientFilter<'_>) {
+    let stops: Vec<&anicraft_doc::GradientStop> = f.stops.iter().take(15).collect();
     w.u8(id);
     w.u8(stops.len() as u8);
     for s in &stops {
@@ -120,16 +139,16 @@ fn write_gradient_filter(w: &mut Writer, id: u8, blur_x: &f32, blur_y: &f32, str
     for s in &stops {
         w.u8((s.offset.clamp(0.0, 1.0) * 255.0).round() as u8);
     }
-    w.fixed16(*blur_x);
-    w.fixed16(*blur_y);
-    w.fixed16(angle_radians(*angle));
-    w.fixed16(*distance);
-    w.fixed8(*strength);
-    w.bit(*side != FilterSide::Outer);
-    w.bit(*knockout);
+    w.fixed16(f.blur_x);
+    w.fixed16(f.blur_y);
+    w.fixed16(angle_radians(f.angle));
+    w.fixed16(f.distance);
+    w.fixed8(f.strength);
+    w.bit(f.side != FilterSide::Outer);
+    w.bit(f.knockout);
     w.bit(true); // CompositeSource
-    w.bit(*side == FilterSide::Full);
-    w.bits(u32::from(*quality), 4);
+    w.bit(f.side == FilterSide::Full);
+    w.bits(u32::from(f.quality), 4);
 }
 
 /// The row-major 4×5 colour matrix of the Adjust Color filter (brightness, contrast,

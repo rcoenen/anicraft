@@ -248,7 +248,14 @@ fn emit_movie(
     }
     let mut carry_depths: Vec<u16> = Vec::new();
     for scene in &doc.scenes {
-        carry_depths = emit_timeline(doc, &scene.timeline, is_avm1, as2_files, &carry_depths, dict, defs, root, report)?;
+        carry_depths = emit_timeline(
+            doc,
+            &scene.timeline,
+            Scripts { is_avm1, as2_files },
+            &carry_depths,
+            root,
+            &mut EmitOut { dict, defs, report },
+        )?;
     }
     if is_avm1 {
         emit_avm1_exports(doc, as2_files, dict, defs, report);
@@ -278,7 +285,7 @@ fn emit_linked_symbols(
             continue;
         }
         let char_id = match sym.kind {
-            SymbolKind::Button => emit_button(doc, sym, &[], is_avm1, as2_files, dict, defs, report),
+            SymbolKind::Button => emit_button(doc, sym, &[], Scripts { is_avm1, as2_files }, &mut EmitOut { dict, defs, report }),
             _ => emit_sprite(doc, sym, is_avm1, as2_files, dict, defs, report),
         };
         out.push((char_id, linkage.class.clone()));
@@ -701,18 +708,22 @@ struct MorphSpan {
     color: ColorTransform,
 }
 
-#[allow(clippy::too_many_arguments)]
+struct EmitOut<'a> {
+    dict: &'a mut Dict,
+    defs: &'a mut Writer,
+    report: &'a mut ExportReport,
+}
+
 fn emit_timeline(
     doc: &Document,
     tl: &Timeline,
-    is_avm1: bool,
-    as2_files: &[(String, String)],
+    scripts: Scripts<'_>,
     clear_depths: &[u16],
-    dict: &mut Dict,
-    defs: &mut Writer,
     body: &mut Writer,
-    report: &mut ExportReport,
+    out: &mut EmitOut<'_>,
 ) -> Result<Vec<u16>, String> {
+    let Scripts { is_avm1, as2_files } = scripts;
+    let EmitOut { dict, defs, report } = out;
     let n = tl.frame_count();
     let depths = assign_depths(tl);
     let morphs = detect_morph_spans(tl, dict, defs, report)?;
@@ -954,7 +965,7 @@ fn emit_element_def(doc: &Document, el: &Element, at: (u32, u32), scripts: Scrip
                         } else {
                             Vec::new()
                         };
-                        let id = emit_button(doc, sym, &handlers, is_avm1, as2_files, dict, defs, report);
+                        let id = emit_button(doc, sym, &handlers, scripts, &mut EmitOut { dict, defs, report });
                         if !handlers.is_empty() {
                             dict.button_instances.insert(el.id, id);
                         }
@@ -970,7 +981,7 @@ fn emit_element_def(doc: &Document, el: &Element, at: (u32, u32), scripts: Scrip
                     if *loop_mode != anicraft_doc::LoopMode::SingleFrame && holds_movie_clip(doc, sym) {
                         report.notes.push(format!("graphic '{}' is exported frame by frame (it starts past its first frame or plays once); movie clips inside it restart on each frame", sym.name));
                     }
-                    emit_graphic_single_frame(doc, sym, local, is_avm1, as2_files, dict, defs, report)
+                    emit_graphic_single_frame(doc, sym, local, scripts, &mut EmitOut { dict, defs, report })
                 }
                 _ => emit_sprite(doc, sym, is_avm1, as2_files, dict, defs, report),
             })
@@ -1159,7 +1170,7 @@ fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, as2_files: &[(String
     dict.sprites.insert(sym.id, id);
 
     let mut body = Writer::new();
-    emit_timeline(doc, &sym.timeline, is_avm1, as2_files, &[], dict, defs, &mut body, report).ok();
+    emit_timeline(doc, &sym.timeline, Scripts { is_avm1, as2_files }, &[], &mut body, &mut EmitOut { dict, defs, report }).ok();
 
     // A Graphic symbol with a scaling grid.
     if let Some(grid) = sym.scale_grid {
@@ -1181,17 +1192,14 @@ fn emit_sprite(doc: &Document, sym: &Symbol, is_avm1: bool, as2_files: &[(String
 
 /// Emit a 1-frame `DefineSprite` holding only `first_frame` of a `SymbolKind::Graphic` placed
 /// with `LoopMode::SingleFrame` so it stays fixed on that pose instead of looping.
-#[allow(clippy::too_many_arguments)]
 fn emit_graphic_single_frame(
     doc: &Document,
     sym: &Symbol,
     first_frame: u32,
-    is_avm1: bool,
-    as2_files: &[(String, String)],
-    dict: &mut Dict,
-    defs: &mut Writer,
-    report: &mut ExportReport,
+    scripts: Scripts<'_>,
+    out: &mut EmitOut<'_>,
 ) -> u16 {
+    let EmitOut { dict, defs, report } = out;
     let fc = sym.timeline.frame_count().max(1);
     let target = first_frame.min(fc - 1);
     if let Some(&id) = dict.graphic_frames.get(&(sym.id, target)) {
@@ -1213,7 +1221,7 @@ fn emit_graphic_single_frame(
                 if depth == 0 {
                     continue;
                 }
-                let Some(character) = emit_element_def(doc, &el, (target, kf_start), Scripts { is_avm1, as2_files }, dict, defs, report) else { continue };
+                let Some(character) = emit_element_def(doc, &el, (target, kf_start), scripts, dict, defs, report) else { continue };
                 let color = with_opacity(el.color.transform(), opacity);
                 let (blend, filters) = element_effects(&el, report);
                 let p = Placement {
@@ -1242,17 +1250,14 @@ fn emit_graphic_single_frame(
     id
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_button(
     doc: &Document,
     sym: &Symbol,
     handlers: &[anicraft_avm1::ButtonHandler],
-    is_avm1: bool,
-    as2_files: &[(String, String)],
-    dict: &mut Dict,
-    defs: &mut Writer,
-    report: &mut ExportReport,
+    scripts: Scripts<'_>,
+    out: &mut EmitOut<'_>,
 ) -> u16 {
+    let EmitOut { dict, defs, report } = out;
     if handlers.is_empty()
         && let Some(&id) = dict.buttons.get(&sym.id)
     {
@@ -1279,7 +1284,7 @@ fn emit_button(
         } else {
             continue;
         };
-        emit_button_state(doc, &sym.timeline, src_frame, flag_bit, is_avm1, as2_files, dict, defs, report, &mut rec);
+        emit_button_state(doc, &sym.timeline, (src_frame, flag_bit), scripts, &mut EmitOut { dict, defs, report }, &mut rec);
     }
     rec.u8(0); // end of button records
     let rec_bytes = rec.into_bytes();
@@ -1377,19 +1382,15 @@ fn emit_button_sounds(
     defs.bytes(&tag(TAG_DEFINE_BUTTON_SOUND, &bs.into_bytes()));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_button_state(
     doc: &Document,
     tl: &Timeline,
-    frame: u32,
-    flag_bit: u8,
-    is_avm1: bool,
-    as2_files: &[(String, String)],
-    dict: &mut Dict,
-    defs: &mut Writer,
-    report: &mut ExportReport,
+    (frame, flag_bit): (u32, u8),
+    scripts: Scripts<'_>,
+    out: &mut EmitOut<'_>,
     w: &mut Writer,
 ) {
+    let EmitOut { dict, defs, report } = out;
     let depths = assign_depths(tl);
     let mut placements: Vec<Placement> = Vec::new();
     for (idx, layer) in tl.layers.iter().enumerate() {
@@ -1400,7 +1401,7 @@ fn emit_button_state(
         if let Some((kf_start, elements)) = evaluate_layer_elements(layer, frame) {
             for el in expand_groups(&elements).into_owned() {
                 let Some(depth) = depths.depth.get(&el.id).copied() else { continue };
-                if let Some(char_id) = emit_element_def(doc, &el, (frame, kf_start), Scripts { is_avm1, as2_files }, dict, defs, report) {
+                if let Some(char_id) = emit_element_def(doc, &el, (frame, kf_start), scripts, dict, defs, report) {
                     let (blend, filters) = element_effects(&el, report);
                     placements.push(Placement {
                         depth,
@@ -1765,7 +1766,7 @@ fn emit_frame_sounds(doc: &Document, sounds: &FrameSounds<'_>, frame: u32, dict:
         if fs.sync == SoundSync::Stream {
             // A stream sound plays over its keyframe's whole span.
             if frame >= k.start && frame < k.end() {
-                emit_stream(doc, fs, sound, k, frame, dict, body, report)?;
+                emit_stream(doc, &StreamSlice { fs, sound, start: k.start, frame }, dict, body, report)?;
             }
         } else if k.start == frame
             && let Ok(c) = sound_char(doc, fs.sound, dict, defs, report)
@@ -1805,8 +1806,15 @@ fn sound_char(doc: &Document, id: SoundId, dict: &mut Dict, defs: &mut Writer, r
     Ok(c)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_stream(doc: &Document, fs: &anicraft_doc::FrameSound, sound: &Sound, k: &anicraft_doc::Keyframe, frame: u32, dict: &mut Dict, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+struct StreamSlice<'a> {
+    fs: &'a anicraft_doc::FrameSound,
+    sound: &'a Sound,
+    start: u32,
+    frame: u32,
+}
+
+fn emit_stream(doc: &Document, slice: &StreamSlice<'_>, dict: &mut Dict, body: &mut Writer, report: &mut ExportReport) -> Result<(), String> {
+    let StreamSlice { fs, sound, start: kf_start, frame } = *slice;
     let prepared = match dict.prepared_sounds.get(&fs.sound) {
         Some(p) => p.clone(),
         None => {
@@ -1829,10 +1837,10 @@ fn emit_stream(doc: &Document, fs: &anicraft_doc::FrameSound, sound: &Sound, k: 
     let bytes_per_frame = u32::from(samples_per_frame) * 2 * channels;
 
     // The head is declared once, at the stream's first frame.
-    if frame == k.start {
+    if frame == kf_start {
         body.bytes(&tag(TAG_SOUND_STREAM_HEAD2, &media::sound_stream_head(&prepared, samples_per_frame)));
     }
-    let offset = u64::from(frame - k.start) * u64::from(bytes_per_frame);
+    let offset = u64::from(frame - kf_start) * u64::from(bytes_per_frame);
     let start = (offset.min(prepared.pcm16.len() as u64)) as usize;
     let end = (start.saturating_add(bytes_per_frame as usize)).min(prepared.pcm16.len());
     if end > start {

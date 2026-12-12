@@ -417,7 +417,7 @@ fn read_tables(r: &mut Reader<'_>, p: &Pools, issues: &mut Vec<Issue>) -> Result
             exceptions.push((from, to, target));
         }
         read_traits(r, p, &t, issues)?;
-        verify_code(method, &code, max_stack, local_count, init_scope, max_scope, p, &t, issues);
+        verify_code(&MethodCode { method, code: &code, max_stack, local_count, init_scope, max_scope }, p, &t, issues);
     }
     // Every method signature that a trait or initialiser points at should have a body in the
     // ABC this crate writes; a missing body is reported because the player would refuse it.
@@ -688,8 +688,17 @@ fn info(op: u8) -> Option<Info> {
     Some(i)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn verify_code(method: u32, code: &[u8], max_stack: u32, local_count: u32, init_scope: u32, max_scope: u32, p: &Pools, t: &Tables, issues: &mut Vec<Issue>) {
+struct MethodCode<'a> {
+    method: u32,
+    code: &'a [u8],
+    max_stack: u32,
+    local_count: u32,
+    init_scope: u32,
+    max_scope: u32,
+}
+
+fn verify_code(m: &MethodCode<'_>, p: &Pools, t: &Tables, issues: &mut Vec<Issue>) {
+    let &MethodCode { method, code, max_stack, local_count, init_scope, max_scope } = m;
     if code.is_empty() {
         issues.push(Issue { offset: 0, message: format!("method {method}: the code is empty") });
         return;
