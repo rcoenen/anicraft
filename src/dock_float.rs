@@ -23,6 +23,7 @@ pub fn floating(app: &mut App, ctx: &egui::Context) {
     let floats = app.dock.floating.clone();
     let layout = app.dock.clone();
     app.dock_view.desk.retain(|id, _| floats.iter().any(|f| f.id == *id));
+    app.dock_view.live.retain(|id, _| floats.iter().any(|f| f.id == *id));
     // A window that has gone takes its watch with it: a later one given its number starts afresh.
     app.dock_view.stray.retain(|id, _| floats.iter().any(|f| f.id == *id));
     let own = crate::dock_ui::own_windows(app, ctx);
@@ -149,11 +150,17 @@ fn own_window(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, ac
     let Some(p) = f.shown() else { return };
     let title = crate::i18n::t(p.label()).to_string();
     // A saved corner on a display that has gone opens over the editor instead (and the layout
-    // keeps that place).
-    let (at, size) = crate::platform::opening_place(ctx, f.at.map(|a| pos2(a[0], a[1])), vec2(f.size[0], f.size[1]));
-    if let Some(at) = at.filter(|a| f.at != Some([a.x, a.y])) {
-        acts.push(Act::Placed(f.id, [at.x.round(), at.y.round()], [size.x.round(), size.y.round()]));
-    }
+    // keeps that place). Once open (`live` is known), `bring_stray_back` handles recovery from
+    // the window's actual position rather than re-checking the historical `f.at`.
+    let (at, size) = if let Some((live_at, live_size)) = app.dock_view.live.get(&f.id).copied() {
+        (Some(pos2(live_at[0], live_at[1])), vec2(live_size[0], live_size[1]))
+    } else {
+        let (at, size) = crate::platform::opening_place(ctx, f.at.map(|a| pos2(a[0], a[1])), vec2(f.size[0], f.size[1]));
+        if let Some(at) = at.filter(|a| f.at != Some([a.x, a.y])) {
+            acts.push(Act::Placed(f.id, [at.x.round(), at.y.round()], [size.x.round(), size.y.round()]));
+        }
+        (at, size)
+    };
     let mut builder = egui::ViewportBuilder::default().with_title(title.clone()).with_inner_size(size).with_min_inner_size([crate::dock::MIN_FLOAT, 120.0]);
     if let Some(at) = at {
         builder = builder.with_position(at);

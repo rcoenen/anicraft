@@ -1048,6 +1048,14 @@ pub fn note_displays(ctx: &egui::Context, frame: &eframe::Frame) {
     ctx.data_mut(|d| d.insert_temp(displays_id(), (now, rects)));
 }
 
+/// Marks the cached display list stale so [`note_displays`] re-queries the window system on
+/// the next editor frame, while keeping the last known rects until then.
+fn refresh_displays_next_frame(ctx: &egui::Context) {
+    if let Some((_, rects)) = ctx.data(|d| d.get_temp::<(f64, std::sync::Arc<[egui::Rect]>)>(displays_id())) {
+        ctx.data_mut(|d| d.insert_temp(displays_id(), (f64::NEG_INFINITY, rects)));
+    }
+}
+
 /// The connected displays last noted (empty when not known).
 pub fn displays(ctx: &egui::Context) -> std::sync::Arc<[egui::Rect]> {
     ctx.data(|d| d.get_temp::<(f64, std::sync::Arc<[egui::Rect]>)>(displays_id())).map(|(_, r)| r).unwrap_or_else(|| std::sync::Arc::new([]))
@@ -1083,10 +1091,10 @@ impl Stray {
         true
     }
 
-    /// Whether the window is being watched for a loss (frames with no screen so far), so the
-    /// next frame is wanted soon.
+    /// Whether the window is being watched for a loss (frames with no screen so far while move
+    /// attempts remain), so the next frame is wanted soon.
     pub fn watching(&self) -> bool {
-        self.off > 0
+        self.off > 0 && self.moves < Self::MOVES
     }
 }
 
@@ -1126,6 +1134,15 @@ fn window_on_screen(outer: egui::Rect, monitor: Option<egui::Vec2>, displays: &[
     }
 }
 
+/// Converts a destination position from the editor display's points into the child window's
+/// points so `OuterPosition` lands over the editor even on mixed-scale displays.
+fn in_child_points(at: egui::Pos2, editor_scale: Option<f32>, child_scale: Option<f32>) -> egui::Pos2 {
+    match (editor_scale, child_scale) {
+        (Some(e), Some(c)) if e.is_finite() && c.is_finite() && e > 0.0 && c > 0.0 => egui::pos2(at.x * e / c, at.y * e / c),
+        _ => at,
+    }
+}
+
 /// Once a frame, from inside a window of its own: when the window is on no connected screen
 /// (a display was unplugged while it was open, or its saved place was on one that is gone),
 /// moves it over the editor and returns the new corner and inner size to remember. macOS
@@ -1137,23 +1154,30 @@ pub fn bring_stray_back(ctx: &egui::Context, stray: &mut Stray) -> Option<(egui:
     }
     // A slow look, so a display unplugged while the window sits idle is noticed.
     ctx.request_repaint_after_for(std::time::Duration::from_secs(2), egui::ViewportId::ROOT);
-    let (outer, inner, monitor) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().monitor_size));
+    let (outer, inner, monitor, child_scale) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect, i.viewport().monitor_size, i.viewport().native_pixels_per_point));
     let (Some(outer), Some(inner)) = (outer, inner) else { return None };
     let (main, main_monitor) = editor_window(ctx)?;
     // Nowhere to bring it to while the editor itself reports no screen.
     main_monitor?;
     let displays = displays(ctx);
+    let reported = on_screen(monitor, true);
     let on = window_on_screen(outer, monitor, &displays);
-    if stray.watching() {
-        ctx.request_repaint_after_for(std::time::Duration::from_millis(100), egui::ViewportId::ROOT);
+    if reported == OnScreen::Yes && on == OnScreen::No {
+        // Refresh the display cache on the next editor frame so a newly connected display isn't
+        // missed during the 0.5 s cache interval before `Stray` commits a move.
+        refresh_displays_next_frame(ctx);
     }
     if !stray.lost(on) {
+        if stray.watching() {
+            ctx.request_repaint_after_for(std::time::Duration::from_millis(100), egui::ViewportId::ROOT);
+        }
         return None;
     }
     let (at, size) = bring_back(outer.min, extent(outer), main, main_monitor, &displays, on)?;
+    let editor_scale = ctx.input_for(egui::ViewportId::ROOT, |i| i.viewport().native_pixels_per_point);
     // The window is shrunk by the same amount in its content: its title bar stays what it was.
     let inner_size = (extent(inner) - (extent(outer) - size)).max(egui::vec2(1.0, 1.0));
-    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at));
+    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(in_child_points(at, editor_scale, child_scale)));
     if inner_size != extent(inner) {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner_size));
     }
@@ -1911,7 +1935,17 @@ mod tests {
         assert!((1..=2).contains(&frames), "moved {frames} times in ten frames: a few, not every frame");
         let later = (0..100).filter(|_| s.lost(OnScreen::No)).count();
         assert!(later == 0 && frames <= 2, "the window system keeps saying none: given up on after a couple of tries");
+        assert!(!s.watching(), "fast polling stops once the move budget is exhausted");
         assert!(!s.lost(OnScreen::Unknown));
+    }
+
+    #[test]
+    fn mixed_scale_outer_position_converts_into_child_points() {
+        let at = egui::pos2(200.0, 100.0);
+        assert_eq!(in_child_points(at, Some(2.0), Some(1.0)), egui::pos2(400.0, 200.0));
+        assert_eq!(in_child_points(at, Some(1.0), Some(2.0)), egui::pos2(100.0, 50.0));
+        assert_eq!(in_child_points(at, Some(2.0), Some(2.0)), at);
+        assert_eq!(in_child_points(at, None, Some(2.0)), at);
     }
 
     #[test]
