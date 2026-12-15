@@ -349,6 +349,7 @@ impl App {
         self.dock = l;
         self.dock_view.epoch += 1;
         self.dock_view.placed.clear();
+        self.dock_view.live.clear();
         self.dock_view.stray.clear();
         self.dock_view.flyout = None;
         self.dock_changed();

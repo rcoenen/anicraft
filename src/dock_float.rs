@@ -152,8 +152,10 @@ fn own_window(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, ac
     // A saved corner on a display that has gone opens over the editor instead (and the layout
     // keeps that place). Once open (`live` is known), `bring_stray_back` handles recovery from
     // the window's actual position rather than re-checking the historical `f.at`.
-    let (at, size) = if let Some((live_at, live_size)) = app.dock_view.live.get(&f.id).copied() {
-        (Some(pos2(live_at[0], live_at[1])), vec2(live_size[0], live_size[1]))
+    let (at, size) = if app.dock_view.live.contains_key(&f.id) {
+        // Keep the builder's initial corner and size constant while the window is open so egui
+        // does not feed observed drag positions back into `OuterPosition`.
+        (f.at.map(|a| pos2(a[0], a[1])), vec2(f.size[0], f.size[1]))
     } else {
         let (at, size) = crate::platform::opening_place(ctx, f.at.map(|a| pos2(a[0], a[1])), vec2(f.size[0], f.size[1]));
         if let Some(at) = at.filter(|a| f.at != Some([a.x, a.y])) {
