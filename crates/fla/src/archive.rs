@@ -1070,12 +1070,27 @@ impl<'a> Parser<'a> {
         };
         if has_filters != 0 {
             let snap = self.snap();
-            let decoded = if has_filters == 1 { self.filters() } else { Err(Bad) };
+            let decoded = (|| -> R<(Vec<FilterRec>, u8)> {
+                if has_filters != 1 {
+                    return Err(Bad);
+                }
+                let list = self.filters()?;
+                let blend = self.u8()?;
+                self.skip(2)?;
+                if class == InstanceClass::Graphic && !self.continues_at(self.at, parent) {
+                    return Err(Bad);
+                }
+                Ok((list, blend))
+            })();
             match decoded {
-                Ok(list) => rec.filters = list,
+                Ok((list, blend)) => {
+                    rec.filters = list;
+                    rec.blend = blend;
+                }
                 Err(Bad) => {
-                    // An unknown filter kind, unsupported version, or truncated list: skip the
-                    // filter list, the blend after it, and any settings.
+                    // An unknown filter kind, unsupported version, truncated list, or a list
+                    // that does not end where the parent continues: skip the filter list, the
+                    // blend after it, and any settings.
                     self.restore(snap);
                     self.resync(parent)?;
                     rec.filters_skipped = true;
@@ -1083,9 +1098,10 @@ impl<'a> Parser<'a> {
                     return Ok(Node::Instance(Box::new(rec)));
                 }
             }
+        } else {
+            rec.blend = self.u8()?;
+            self.skip(2)?;
         }
-        rec.blend = self.u8()?;
-        self.skip(2)?;
         if class != InstanceClass::Graphic {
             let snap = self.snap();
             let common_name = rec.name.clone();

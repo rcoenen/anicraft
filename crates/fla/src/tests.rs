@@ -1972,3 +1972,34 @@ fn truncated_or_hostile_filter_payloads_never_panic() {
     let (_, report) = super::doc::import(&bytes).expect("hostile count handled cleanly");
     assert_eq!(report.skipped.get("filters and blend modes on filtered instances (left out)"), Some(&1), "{:?}", report.skipped);
 }
+
+#[test]
+fn truncated_drop_shadow_resyncs_before_following_sibling() {
+    use anicraft_doc::{BlendMode, ElementKind};
+
+    let mut short_drop_shadow = filter_drop_shadow(&FilterBase { distance: 4.0, ..FilterBase::default() });
+    short_drop_shadow.pop(); // drop hide_object so drop_shadow_base over-reads into the blend byte
+
+    let mut w = Ar::new();
+    w.page(|w| {
+        w.layer("fx", 0, None, |w| {
+            w.frame(&[], &FrameSpec { duration: 1, ..FrameSpec::default() }, |w| {
+                w.instance(&InstSpec { blend: 3, filters: vec![short_drop_shadow], ..InstSpec::default() });
+                w.instance(&InstSpec { blend: 3, filters: vec![filter_blur(true, 4.0, 4.0, 1)], ..InstSpec::default() });
+            });
+        });
+    });
+
+    let bytes = write(&[("Contents", synthetic_contents()), ("P 1 1", w.out), ("Symbol 9", one_frame_stream(&rectangle_body()))]);
+    let (doc, report) = super::doc::import(&bytes).expect("imports");
+    assert_eq!(report.skipped.get("filters and blend modes on filtered instances (left out)"), Some(&1), "{:?}", report.skipped);
+
+    let els = &doc.scenes[0].timeline.layers[0].keyframes[0].elements;
+    assert_eq!(els.len(), 2, "both instances placed");
+    let ElementKind::Symbol { blend: b0, filters: f0, .. } = &els[0].kind else { panic!("symbol 0") };
+    assert_eq!(*b0, BlendMode::Normal);
+    assert!(f0.is_empty());
+    let ElementKind::Symbol { blend: b1, filters: f1, .. } = &els[1].kind else { panic!("symbol 1") };
+    assert_eq!(*b1, BlendMode::Multiply);
+    assert_eq!(f1.len(), 1);
+}
