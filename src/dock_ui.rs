@@ -88,6 +88,10 @@ pub struct DockView {
     pub(crate) placed: HashSet<u32>,
     /// Where windows of their own are now (desktop points), kept when AniCraft quits.
     pub(crate) live: HashMap<u32, ([f32; 2], [f32; 2])>,
+    /// The initial corner and size `opening_place` chose for each open window of its own, kept
+    /// constant while the window is open so neither observed drag positions nor a rejected saved
+    /// corner reach the window builder.
+    pub(crate) opened: HashMap<u32, (Option<Pos2>, egui::Vec2)>,
     /// Windows of their own watched for being on no screen (a display that went away).
     pub(crate) stray: HashMap<u32, crate::platform::Stray>,
     /// Windows of their own on the desktop (points): drop targets for a drag.
@@ -350,6 +354,7 @@ impl App {
         self.dock_view.epoch += 1;
         self.dock_view.placed.clear();
         self.dock_view.live.clear();
+        self.dock_view.opened.clear();
         self.dock_view.stray.clear();
         self.dock_view.flyout = None;
         self.dock_changed();
